@@ -50,6 +50,7 @@ type Delivery = {
   alert_id: number | null;
 };
 const kinds: Record<string, string> = {
+  check: "Проверка связи",
   incident: "Замечание",
   manager: "Управляющему",
   owner: "Владельцу",

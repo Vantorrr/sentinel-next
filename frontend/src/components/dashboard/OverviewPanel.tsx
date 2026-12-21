@@ -51,9 +51,7 @@ function Sparkline({ values, color, uid }: { values: number[]; color: string; ui
   );
 }
 function covered(c: Camera) {
-  return (
-    c.stream_status === "online" && !["error", "unavailable", "starting"].includes(c.analysis_status || "")
-  );
+  return c.rules_active === true;
 }
 export function Metrics({
   stats,
@@ -170,9 +168,9 @@ export function Metrics({
         <span>
           {!cams.length
             ? "Нет камер"
-            : online === cams.length
-              ? "Все в сети"
-              : cams.length - online + " без связи"}
+            : online > 0
+              ? "ИИ работает · " + cams.filter((c) => c.analysis_active).length + " из " + cams.length
+              : "Снимки не поступают"}
         </span>
         <div className="bars" aria-hidden="true">
           {Array.from({ length: Math.min(cams.length, 12) }, (_, i) => (

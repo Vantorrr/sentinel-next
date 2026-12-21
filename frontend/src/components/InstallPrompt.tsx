@@ -14,10 +14,7 @@ export function InstallPrompt() {
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    if (localStorage.getItem("sentinel_pwa_dismissed") === "true") {
-      setDismissed(true);
-      return;
-    }
+    if (localStorage.getItem("sentinel_pwa_dismissed") === "true") return;
 
     const handler = (e: Event) => {
       e.preventDefault();

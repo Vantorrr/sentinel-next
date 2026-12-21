@@ -42,14 +42,15 @@ const health: Record<string, string> = {
 };
 const analysis: Record<string, string> = {
   ready: "Анализ активен",
-  zones_only: "Анализ по зонам",
+  zones_only: "ИИ определяет людей",
   starting: "Запуск анализа",
   error: "Ошибка анализа",
   unavailable: "Анализ недоступен",
 };
 function status(cam: CameraInfo) {
+  if (cam.stream_status === "timeout" && cam.hik_channel_online) return "В сети · нет снимка";
   return cam.stream_status === "timeout" && cam.last_error?.includes("OPEN000555")
-    ? "Таймаут OPEN000555"
+    ? "Снимок не получен"
     : health[cam.stream_status || ""] || "Нет связи";
 }
 type Props = {
@@ -111,7 +112,7 @@ export function CameraGrid({ cameras, compact, full, salons, salon, reload, time
               {[
                 ["all", "Все"],
                 ["online", "Онлайн"],
-                ["issues", "Нет связи"],
+                ["issues", "Без снимка"],
               ].map(([key, title]) => (
                 <button key={key} className={filter === key ? "on" : ""} onClick={() => setFilter(key)}>
                   {title}
@@ -173,16 +174,34 @@ export function CameraGrid({ cameras, compact, full, salons, salon, reload, time
             {selected.last_frame_at
               ? "Снимок от " + new Date(selected.last_frame_at).toLocaleString("ru", { timeZone: timezone })
               : "Нет доступного снимка"}{" "}
-            {selected.hik_channel &&
-              ` · Канал ${selected.hik_channel} · Опрос раз в ${selected.poll_interval_sec} с`}
+            {selected.hik_channel && ` · Канал ${selected.hik_channel}`}
+            {selected.hik_channel && selected.stream_status === "online" &&
+              ` · Опрос раз в ${selected.poll_interval_sec} с`}
           </p>
-          {selected.analysis_status && <p>{analysis[selected.analysis_status]}</p>}
+          {selected.stream_status === "online" && (
+            <div className="notice">
+              <strong>
+                {!selected.analysis_active && ["ready", "zones_only"].includes(selected.analysis_status || "")
+                  ? "Нет свежего результата ИИ"
+                  : analysis[selected.analysis_status || "starting"]}
+              </strong>
+              <p>
+                {selected.rules_active && selected.last_rule_check_at
+                  ? "Красная книга · последняя проверка " + clock(selected.last_rule_check_at, timezone, true)
+                  : selected.zones_configured === false
+                    ? "Чтобы проверять правила, разметьте зоны камеры."
+                    : "Сейчас нет свежих проверок Красной книги."}
+              </p>
+            </div>
+          )}
           {selected.last_error && (
             <p className="notice err">
-              {selected.last_error}{" "}
+              {selected.last_error.replace(/[.\s]+$/, "")}.{" "}
               {selected.retry_in_sec
-                ? `Проверка через ${selected.retry_in_sec} с. Поломка камеры не снижает оценку.`
+                ? `Повтор через ${selected.retry_in_sec} с. `
                 : ""}
+              {selected.stream_status !== "online" &&
+                "Без свежих снимков проверка приостановлена. Баллы за сбой не снимаются."}
             </p>
           )}
           {admin && (

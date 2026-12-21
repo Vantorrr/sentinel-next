@@ -350,6 +350,11 @@ export interface Camera {
   frame_width?: number;
   frame_height?: number;
   analysis_status?: string;
+  analysis_active?: boolean;
+  rules_active?: boolean;
+  last_rule_check_at?: string | null;
+  zones_configured?: boolean | null;
+  hik_channel_online?: boolean | null;
   hik_channel?: number;
   last_frame_at?: string;
   poll_interval_sec?: number;
