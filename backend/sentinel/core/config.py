@@ -101,6 +101,13 @@ class Settings(BaseSettings):
     HIKCONNECT_PASSWORD: str = ""
     HIKCONNECT_REGION: str = "ru"  # ru, eu, us, cn, sg, in
 
+    # Hik-Connect for Teams OpenAPI (HCCGW). When both key and secret are set,
+    # device/camera listing and JPEG snapshots use this client. The app login
+    # above stays available for accounts without an OpenAPI key.
+    HIK_APP_KEY: str = ""
+    HIK_APP_SECRET: str = ""
+    HIK_API_BASE_URL: str = "https://hikcentralconnectru.com"
+
     # ── Telegram ───────────────────────────────────────────────────────────
     TELEGRAM_BOT_TOKEN: str = ""
 

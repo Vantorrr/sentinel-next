@@ -1,12 +1,17 @@
 """
-Hik-Connect cloud integration — login with email + password (same as the app).
+Hik-Connect cloud integration.
 
-No developer accounts needed. Just your Hik-Connect login.
+Two clients share these routes:
+
+* Teams OpenAPI (HCCGW) when ``HIK_APP_KEY`` and ``HIK_APP_SECRET`` are set.
+  Device lists, camera lists, and live JPEGs use it, with no PC on site.
+* The Hik-Connect app login (email + password) remains for HLS import.
 """
 
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import Response
 from loguru import logger
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,8 +31,44 @@ from sentinel.services.hikconnect.client import (
     get_hikconnect_client,
     init_hikconnect,
 )
+from sentinel.services.hikconnect.openapi import (
+    HikOpenApiEncryptedError,
+    HikOpenApiError,
+    HikOpenApiTimeoutError,
+    HikOpenCamera,
+    HikOpenDevice,
+    get_or_create_hik_openapi_client,
+)
 
 router = APIRouter(prefix="/hikconnect", tags=["hikconnect"])
+
+
+def _openapi_http(exc: HikOpenApiError) -> HTTPException:
+    if isinstance(exc, HikOpenApiTimeoutError):
+        return HTTPException(504, exc.message)
+    if isinstance(exc, HikOpenApiEncryptedError) or exc.code == "PARAM":
+        return HTTPException(422, exc.message)
+    return HTTPException(502, exc.message)
+
+
+def _camera_row_openapi(camera: HikOpenCamera) -> dict:
+    return {
+        "device_serial": camera.device_serial,
+        "camera_id": camera.id,
+        "name": camera.name,
+        "channel_no": camera.channel_no,
+        "status": "online" if camera.online else "offline",
+    }
+
+
+def _device_row_openapi(device: HikOpenDevice) -> dict:
+    return {
+        "serial": device.serial,
+        "name": device.name,
+        "type": device.device_type,
+        "version": device.version,
+        "status": "online" if device.online else "offline",
+    }
 
 
 class HikConnectLogin(BaseModel):
@@ -89,20 +130,75 @@ async def connect_hikconnect(
         raise HTTPException(500, "Ошибка подключения к Hik-Connect")
 
 
-@router.get("/cameras")
-async def list_hikconnect_cameras(
+@router.get("/devices")
+async def list_hikconnect_devices(
     _: TenantContext = Depends(get_current_tenant),
 ) -> dict:
-    """List cameras from the connected Hik-Connect account."""
+    """List NVRs. OpenAPI is used when an app key and secret are configured."""
+    openapi = get_or_create_hik_openapi_client()
+    if openapi is not None:
+        try:
+            devices = await openapi.list_devices()
+        except HikOpenApiError as exc:
+            raise _openapi_http(exc) from exc
+        return {
+            "source": "openapi",
+            "devices": [_device_row_openapi(device) for device in devices],
+        }
+
     client = get_hikconnect_client()
     if not client:
         raise HTTPException(
             400,
-            "Hik-Connect не подключён. Войдите через админ-панель (email + пароль от приложения).",
+            "Hik-Connect не подключён. Задайте HIK_APP_KEY и HIK_APP_SECRET "
+            "или войдите через админ-панель (email + пароль от приложения).",
+        )
+    try:
+        devices = await client.get_devices()
+    except HikConnectError as exc:
+        raise HTTPException(400, f"Hik-Connect: {exc.message}") from exc
+    return {
+        "source": "app",
+        "devices": [
+            {
+                "serial": device.serial,
+                "name": device.name,
+                "type": device.device_type,
+                "version": device.version,
+                "status": "offline" if device.offline else "online",
+            }
+            for device in devices
+        ],
+    }
+
+
+@router.get("/cameras")
+async def list_hikconnect_cameras(
+    _: TenantContext = Depends(get_current_tenant),
+) -> dict:
+    """List cameras. OpenAPI is preferred when an app key and secret are configured."""
+    openapi = get_or_create_hik_openapi_client()
+    if openapi is not None:
+        try:
+            cameras = await openapi.list_cameras()
+        except HikOpenApiError as exc:
+            raise _openapi_http(exc) from exc
+        return {
+            "source": "openapi",
+            "cameras": [_camera_row_openapi(camera) for camera in cameras],
+        }
+
+    client = get_hikconnect_client()
+    if not client:
+        raise HTTPException(
+            400,
+            "Hik-Connect не подключён. Задайте HIK_APP_KEY и HIK_APP_SECRET "
+            "или войдите через админ-панель (email + пароль от приложения).",
         )
     try:
         cameras = await client.list_all_cameras()
         return {
+            "source": "app",
             "cameras": [
                 {
                     "device_serial": c.device_serial,
@@ -115,7 +211,52 @@ async def list_hikconnect_cameras(
             ],
         }
     except HikConnectError as exc:
-        raise HTTPException(400, f"Hik-Connect: {exc.message}")
+        raise HTTPException(400, f"Hik-Connect: {exc.message}") from exc
+
+
+@router.get("/snapshot/{serial}")
+async def hikconnect_snapshot(
+    serial: str,
+    channel: int = 1,
+    _: TenantContext = Depends(get_current_tenant),
+) -> Response:
+    """Live JPEG from an NVR channel. OpenAPI when configured, else the app ISAPI proxy."""
+    if channel < 1:
+        raise HTTPException(422, "Номер канала должен быть 1 или больше.")
+
+    openapi = get_or_create_hik_openapi_client()
+    if openapi is not None:
+        try:
+            jpeg = await openapi.capture_snapshot(serial, channel)
+        except HikOpenApiError as exc:
+            raise _openapi_http(exc) from exc
+        return Response(
+            content=jpeg,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    client = get_hikconnect_client()
+    if not client:
+        raise HTTPException(
+            400,
+            "Hik-Connect не подключён. Задайте HIK_APP_KEY и HIK_APP_SECRET "
+            "или войдите через админ-панель (email + пароль от приложения).",
+        )
+    try:
+        jpeg = await client.get_snapshot_jpeg(serial, channel)
+    except HikConnectError as exc:
+        raise HTTPException(400, f"Hik-Connect: {exc.message}") from exc
+    if not jpeg:
+        raise HTTPException(
+            502,
+            "Снимок не получен. Облако не вернуло JPEG для этого канала.",
+        )
+    return Response(
+        content=jpeg,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.post("/import")
