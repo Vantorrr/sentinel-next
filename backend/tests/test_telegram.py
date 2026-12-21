@@ -117,6 +117,28 @@ async def test_group_admin_and_private_identity():
     assert await api.may_manage({"id": 5, "type": "private"}, user)
 
 
+@pytest.mark.parametrize("cmd,linked", [("/start", None), ("/help", 42)])
+async def test_personal_key_is_entered_only_in_dashboard(monkeypatch, cmd, linked):
+    session = AsyncMock()
+    session.__aenter__.return_value.scalar.return_value = linked
+    monkeypatch.setattr(commands, "AsyncSessionLocal", lambda: session)
+    monkeypatch.setattr(telegram.cfg, "FRONTEND_URL", "https://example.test/")
+    api = TelegramAPI(None, "test")
+    api.call = AsyncMock()
+    msg = {"chat": {"id": 5, "type": "private"}, "from": {"id": 5}, "text": cmd}
+    await commands.message(api, msg, "DemoBot")
+    sent = api.call.await_args.kwargs
+    assert "Подключить Telegram" in sent["text"] and "Не отправляйте" in sent["text"]
+    assert sent["reply_markup"] == {"inline_keyboard": [[{
+        "text": "Войти по личному ключу", "url": "https://example.test/?key",
+    }]]}
+    if linked:
+        assert "/alerts" in sent["text"]
+    monkeypatch.setattr(telegram.cfg, "FRONTEND_URL", "http://example.test/")
+    await commands.message(api, msg, "DemoBot")
+    assert "inline_keyboard" not in api.call.await_args.kwargs["reply_markup"]
+
+
 async def test_webhook_secret_and_duplicate_updates(monkeypatch):
     app = FastAPI()
     app.include_router(router)
@@ -338,3 +360,38 @@ async def test_pollers_share_one_transaction_lock(monkeypatch):
         assert bot.api.call.await_args.kwargs["offset"] == 100
     finally:
         await engine.dispose()
+
+
+async def test_personal_key_removal_revokes_chat_and_unused_grant(tg, monkeypatch):
+    from sentinel.db.models.tenant import User
+    redis = AsyncMock()
+    monkeypatch.setattr(EventBus.get(), "_pub", redis)
+    monkeypatch.setattr(telegram, "current", SimpleNamespace(username="DemoBot"))
+    tg.ctx.user_id = "personal"
+    tg.ctx.telegram_role = "owner"
+    async with tg.sessions.begin() as db:
+        db.add(User(id="personal", tenant_id="a", name="Test", role="admin",
+                    email="key@example.invalid", password_hash="disabled",
+                    access_key_hash="a" * 64, telegram_role="owner"))
+    assert (await tg.c.post(BASE + "/invites", json={"role": "manager"})).status_code == 403
+    assert (await tg.c.get(BASE + "/targets")).json()["targets"] == []
+    assert (await tg.c.get(BASE + "/logs")).status_code == 200
+    assert (await tg.c.delete(BASE + "/targets/3")).status_code == 404
+    issued = []
+    for _ in range(2):
+        response = await tg.c.post(BASE + "/invites", json={"role": "owner"})
+        assert response.status_code == 200
+        issued.append(response.json()["url"].split("?start=")[1])
+    redis.getdel.return_value = redis.set.await_args.args[1]
+    for uid, token in enumerate(issued, start=71):
+        await commands.message(tg.api, {
+            "chat": {"id": uid, "type": "private"}, "from": {"id": uid},
+            "text": f"/start {token}",
+        }, "DemoBot")
+        if uid == 71:
+            assert await commands._report("71", "/summary")
+            async with tg.sessions.begin() as db:
+                await db.delete(await db.get(User, "personal"))
+    assert not await commands._report("71", "/summary")
+    assert not await commands._report("72", "/summary")
+    assert await commands._report("3", "/summary")  # Independent owner unaffected.

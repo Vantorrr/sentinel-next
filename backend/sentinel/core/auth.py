@@ -20,17 +20,18 @@ Public endpoints (no auth):
 
 from __future__ import annotations
 
-import uuid
+import hashlib
+import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Annotated
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, status
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 from loguru import logger
 import bcrypt
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,6 +39,8 @@ from sentinel.core.config import get_settings
 from sentinel.db.base import AsyncSessionLocal
 
 cfg = get_settings()
+TelegramRole = Literal["owner", "manager", "admin"]
+_PERSONAL_PREFIX = "wa_"
 
 _ALGORITHM = "HS256"
 _TOKEN_EXPIRE_HOURS = 72
@@ -58,6 +61,7 @@ class TenantContext:
     role: str          # "superadmin" | "admin" | "viewer"
     user_id: str = ""
     tenant_name: str = ""
+    telegram_role: str | None = None
 
 
 class TokenPayload(BaseModel):
@@ -120,8 +124,45 @@ def verify_token(token: str) -> TokenPayload:
 
 # ── Resolve tenant from API key (DB lookup) ──────────────────────────────────
 
+def _key_digest(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def new_personal_key() -> tuple[str, str]:
+    """Generate a 256-bit bearer secret. Only the indexed digest is persisted."""
+    key = _PERSONAL_PREFIX + secrets.token_urlsafe(32)
+    return key, _key_digest(key)
+
+
+async def _personal_login(key: str) -> LoginResponse:
+    from sentinel.db.models.tenant import Tenant, User
+
+    async with AsyncSessionLocal() as db, db.begin():
+        row = (await db.execute(
+            select(User, Tenant.name)
+            .join(Tenant, Tenant.id == User.tenant_id)
+            .where(
+                User.access_key_hash == _key_digest(key),
+                User.is_active.is_(True), Tenant.is_active.is_(True),
+                User.role == "admin", User.telegram_role.in_(("owner", "manager", "admin")),
+            )
+        )).one_or_none()
+        if not row:
+            raise HTTPException(401, "Неверный ключ")
+        user, salon_name = row
+        user.last_login = datetime.now(timezone.utc)
+        return LoginResponse(
+            access_token=create_access_token(user.id, user.tenant_id, user.role, salon_name),
+            user={
+                "id": user.id, "email": "", "name": user.name, "role": user.role,
+                "tenant_id": user.tenant_id, "tenant_name": salon_name,
+                "telegram_role": user.telegram_role,
+            },
+        )
+
+
 async def _resolve_tenant_by_api_key(api_key: str) -> TenantContext | None:
-    if api_key == "sk-legacy-placeholder":
+    if api_key == "sk-legacy-placeholder" or api_key.startswith(_PERSONAL_PREFIX):
         return None
     from sentinel.db.models.tenant import Tenant
     async with AsyncSessionLocal() as session:
@@ -157,7 +198,7 @@ async def _active_context(token: str) -> TenantContext:
         if (not user or not user.is_active or user.role != p.role
                 or (user.tenant_id or "__all__") != p.tenant_id):
             raise HTTPException(401, "Доступ изменён. Войдите заново.")
-    return TenantContext(p.tenant_id, p.role, p.sub, p.tenant_name)
+        return TenantContext(p.tenant_id, p.role, p.sub, p.tenant_name, user.telegram_role)
 
 
 # ── Dependencies ─────────────────────────────────────────────────────────────
@@ -259,7 +300,7 @@ async def login(req: LoginRequest) -> LoginResponse:
 
     async with AsyncSessionLocal() as session:
         result = await session.execute(
-            select(User).where(User.email == req.email, User.is_active == True)  # noqa: E712
+            select(User).where(User.email == req.email, User.is_active.is_(True), User.access_key_hash.is_(None))
         )
         user = result.scalar_one_or_none()
 
@@ -317,11 +358,14 @@ class LegacyApiKeyLogin(BaseModel):
 
 @auth_router.post("/token", response_model=LoginResponse)
 async def legacy_token(req: LegacyApiKeyLogin) -> LoginResponse:
-    """Legacy: exchange API key for JWT. Used by old frontends / scripts."""
-    ctx = await _resolve_tenant_by_api_key(req.api_key)
+    """Exchange a personal, tenant or platform credential for a scoped JWT."""
+    key = req.api_key.strip()
+    if key.startswith(_PERSONAL_PREFIX) and key != cfg.SECRET_KEY:
+        return await _personal_login(key)
+    ctx = await _resolve_tenant_by_api_key(key)
     if not ctx:
         # Fallback: check if it matches SECRET_KEY (superadmin)
-        if req.api_key == cfg.SECRET_KEY:
+        if key == cfg.SECRET_KEY:
             token = create_access_token(
                 user_id="superadmin",
                 tenant_id="__all__",
@@ -368,4 +412,5 @@ async def me(tenant: TenantContext = Depends(get_current_tenant)) -> dict:
         "tenant_id": tenant.tenant_id,
         "tenant_name": tenant.tenant_name,
         "role": tenant.role,
+        "telegram_role": tenant.telegram_role,
     }

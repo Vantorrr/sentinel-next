@@ -7,13 +7,13 @@ import uuid
 from typing import Literal
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from loguru import logger
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sentinel.core.auth import TenantContext, hash_password, require_superadmin
+from sentinel.core.auth import TelegramRole, TenantContext, hash_password, new_personal_key, require_superadmin
 from sentinel.db.base import get_db
 from sentinel.db.models.person import Alert, Visit
 from sentinel.db.models.tenant import AgentRegistration, Tenant, User
@@ -53,6 +53,17 @@ class TenantSummary(BaseModel):
     users_count: int = 0
     agents_count: int = 0
     visits_today: int = 0
+
+
+class PersonalKeyRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    name: str = Field(min_length=1, max_length=128)
+    telegram_role: TelegramRole
+
+
+class IssuedKey(PersonalKeyRequest):
+    id: str
+    access_key: str = Field(repr=False)
 
 
 class CreateUserRequest(BaseModel):
@@ -173,7 +184,8 @@ async def get_tenant(
         "address": tenant.address,
         "created_at": tenant.created_at.isoformat() if tenant.created_at else "",
         "users": [
-            {"id": u.id, "email": u.email, "name": u.name, "role": u.role, "is_active": u.is_active}
+            {"id": u.id, "email": "" if u.access_key_hash else u.email, "name": u.name,
+             "role": u.role, "is_active": u.is_active, "telegram_role": u.telegram_role}
             for u in users.scalars()
         ],
         "agents": [
@@ -269,6 +281,31 @@ async def delete_tenant(
 
 
 # ── User management ──────────────────────────────────────────────────────────
+
+@router.post("/tenants/{tenant_id}/access-keys", response_model=IssuedKey, status_code=201)
+async def create_access_key(
+    tenant_id: str,
+    req: PersonalKeyRequest,
+    response: Response,
+    _: TenantContext = Depends(require_superadmin),
+    db: AsyncSession = Depends(get_db),
+) -> IssuedKey:
+    tenant = await db.get(Tenant, tenant_id)
+    if not tenant or not tenant.is_active:
+        raise HTTPException(404, "Активный салон не найден")
+    user_id = str(uuid.uuid4())
+    key, digest = new_personal_key()
+    # These accounts have no password credential. All three Telegram roles
+    # are salon administrators in the web cabinet, never network operators.
+    db.add(User(
+        id=user_id, tenant_id=tenant_id, name=req.name,
+        email=f"{user_id}@access.invalid", password_hash="!",
+        role="admin", telegram_role=req.telegram_role, access_key_hash=digest, is_active=True,
+    ))
+    await db.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return IssuedKey(id=user_id, access_key=key, name=req.name, telegram_role=req.telegram_role)
+
 
 @router.post("/tenants/{tenant_id}/users", response_model=UserResponse, status_code=201)
 async def create_user(

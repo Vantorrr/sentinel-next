@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 
-from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
 from loguru import logger
 from pydantic import BaseModel
 
-from sentinel.core.auth import TenantContext, require_ws_auth
+from sentinel.core.auth import TenantContext, _active_context, require_ws_auth
 from sentinel.core.events import EventBus, SentinelEvent
 
 router = APIRouter(tags=["websocket"])
@@ -62,6 +63,7 @@ async def events_gateway(
                 break
 
     recv_task = asyncio.create_task(recv_filter())
+    next_check = time.monotonic() + 10
 
     try:
         while True:
@@ -73,6 +75,15 @@ async def events_gateway(
                 except Exception:
                     break
                 continue
+
+            # A revoked personal key may still have an open browser tab.
+            if tenant.telegram_role and time.monotonic() >= next_check:
+                try:
+                    await _active_context(websocket.query_params.get("token", ""))
+                except HTTPException:
+                    await websocket.close(code=4001, reason="Access revoked")
+                    break
+                next_check = time.monotonic() + 10
 
             # Tenant isolation: only send events belonging to this tenant
             if not visible_event(tenant, event):

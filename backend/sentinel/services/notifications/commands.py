@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy import select
 
+from sentinel.core.config import get_settings
 from sentinel.db.base import AsyncSessionLocal
 from sentinel.db.models.notifications import NotificationLog as Job
 from sentinel.db.models.notifications import NotificationTarget as Target
@@ -30,6 +31,10 @@ KEYBOARD = {
     "is_persistent": True,
 }
 REMOVE = {"remove_keyboard": True}
+KEY_LOGIN = (
+    "Введите личный ключ в кабинете и нажмите «Подключить Telegram». "
+    "Не отправляйте постоянный ключ в переписку."
+)
 WELCOME = (
     "🛡 <b>Sentinel · Вай Тай</b>\n\n"
     "Получите одноразовую ссылку в кабинете в разделе «Уведомления» и откройте её в Telegram. "
@@ -104,7 +109,16 @@ async def message(api: TelegramAPI, msg: dict, username: str) -> None:
     elif cmd in ("/start", "/help"):
         async with AsyncSessionLocal() as db:
             linked = await db.scalar(select(Target.id).where(Target.chat_id == chat_id).limit(1))
-        await send(HELP if linked else WELCOME, KEYBOARD if linked else REMOVE)
+        frontend = get_settings().FRONTEND_URL.rstrip("/")
+        if chat.get("type") == "private" and frontend.startswith("https://") and (
+            not linked or cmd == "/help"
+        ):
+            intro = HELP if linked else "🛡 <b>Sentinel · Вай Тай</b>"
+            await send(f"{intro}\n\n{KEY_LOGIN}", {"inline_keyboard": [[{
+                "text": "Войти по личному ключу", "url": frontend + "/?key",
+            }]]})
+        else:
+            await send(HELP if linked else WELCOME, KEYBOARD if linked else REMOVE)
     else:
         sections = await _report(chat_id, cmd)
         if not sections:

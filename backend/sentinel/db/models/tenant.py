@@ -79,6 +79,8 @@ class User(Base):
     )
     email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    access_key_hash: Mapped[str | None] = mapped_column(String(64), unique=True)
+    telegram_role: Mapped[str | None] = mapped_column(String(16))
     name: Mapped[str] = mapped_column(String(255), default="")
     role: Mapped[UserRole] = mapped_column(String(20), default=UserRole.VIEWER, index=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)

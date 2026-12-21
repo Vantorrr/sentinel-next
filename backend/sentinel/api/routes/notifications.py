@@ -13,7 +13,7 @@ from sentinel.core.auth import TenantContext, get_current_tenant
 from sentinel.core.config import get_settings
 from sentinel.db.base import get_db
 from sentinel.db.models.notifications import NotificationLog, NotificationTarget
-from sentinel.db.models.tenant import Tenant
+from sentinel.db.models.tenant import Tenant, User
 from sentinel.services.notifications import telegram
 from sentinel.services.notifications.client import webhook_enabled
 from sentinel.services.notifications.links import INVITE_TTL, make_invite
@@ -45,6 +45,8 @@ async def targets(db: DB, ctx: Auth, tenant_id: str | None = None) -> dict:
     stmt = select(NotificationTarget).order_by(NotificationTarget.id)
     if scope is not None:
         stmt = stmt.where(NotificationTarget.tenant_id == scope)
+    if ctx.telegram_role:
+        stmt = stmt.where(NotificationTarget.user_id == ctx.user_id)
     bot = telegram.current
     enabled = bool(cfg.TELEGRAM_BOT_TOKEN)
     return {
@@ -73,8 +75,17 @@ async def invite(body: Invite, db: DB, ctx: Auth, tenant_id: str | None = None) 
     bot = telegram.current
     if not bot or not bot.username:
         raise HTTPException(503, "Telegram-бот недоступен. Проверьте конфигурацию.")
+    issuer = None
+    if scope and ctx.role == "admin" and ctx.user_id and "@" not in ctx.user_id:
+        user = await db.get(User, ctx.user_id)
+        if not user or user.tenant_id != scope or not user.is_active:
+            raise HTTPException(403, "Доступ отозван")
+        if user.access_key_hash:
+            if user.telegram_role != body.role:
+                raise HTTPException(403, "Роль назначена при выдаче личного ключа")
+            issuer = user.id
     try:
-        token = await make_invite(scope, body.role)
+        token = await make_invite(scope, body.role, issuer)
     except Exception:
         raise HTTPException(503, "Сервис приглашений недоступен") from None
     return {
@@ -88,7 +99,8 @@ async def invite(body: Invite, db: DB, ctx: Auth, tenant_id: str | None = None) 
 async def remove(target_id: int, db: DB, ctx: Auth, tenant_id: str | None = None) -> dict:
     scope = _scope(ctx, tenant_id)
     target = await db.get(NotificationTarget, target_id)
-    if not target or (scope is not None and target.tenant_id != scope):
+    if (not target or (scope is not None and target.tenant_id != scope)
+            or (ctx.telegram_role and target.user_id != ctx.user_id)):
         raise HTTPException(404, "Получатель не найден")
     if target.role == "admin":
         await db.execute(update(Tenant).where(
@@ -105,6 +117,8 @@ async def logs(db: DB, ctx: Auth, tenant_id: str | None = None) -> dict:
     stmt = select(NotificationLog).order_by(NotificationLog.id.desc()).limit(100)
     if scope is not None:
         stmt = stmt.where(NotificationLog.tenant_id == scope)
+    if ctx.telegram_role:
+        stmt = stmt.join(NotificationTarget).where(NotificationTarget.user_id == ctx.user_id)
     return {"logs": [
         {"id": row.id, "kind": row.kind, "status": row.status,
          "attempts": row.attempts, "last_error": row.last_error, "created_at": row.created_at,
