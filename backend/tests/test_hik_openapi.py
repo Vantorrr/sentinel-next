@@ -846,3 +846,30 @@ async def test_aclose_clears_singleton():
     assert get_hik_openapi_client() is None
     # Injected client is not closed by the singleton helper.
     await http.aclose()
+
+
+@pytest.mark.parametrize("failure", ["network", "503"])
+async def test_storage_retry_reuses_ticket_without_a_second_capture(failure):
+    captures = downloads = 0
+
+    def handler(request):
+        nonlocal captures, downloads
+        if request.url.path.endswith("/token/get"):
+            return _json(_token_body(area=""))
+        if request.url.path.endswith("/capturePic"):
+            captures += 1
+            return _json({"errorCode": "0", "data": {"captureUrl": "https://cdn.example/a?ticket=redacted"}})
+        assert not request.headers.get("Token")
+        downloads += 1
+        if downloads == 1:
+            if failure == "network":
+                raise httpx.ReadTimeout("Temporary storage problem")
+            return httpx.Response(503)
+        return httpx.Response(200, content=JPEG)
+
+    client, http = _client(handler)
+    try:
+        assert await client.capture_snapshot("SER", 1) == JPEG
+        assert (captures, downloads) == (1, 2)
+    finally:
+        await http.aclose()

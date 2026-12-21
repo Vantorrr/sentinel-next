@@ -492,21 +492,22 @@ class HikOpenApiClient:
                 "SNAPSHOT_URL",
                 "Hik OpenAPI returned a snapshot URL that is not http(s).",
             )
-        try:
-            # Presigned capture URLs reject unexpected headers, so this GET
-            # does not send the OpenAPI Token.
-            response = await self._http.get(url)
-        except httpx.HTTPError as exc:
-            raise HikOpenApiError(
-                "DOWNLOAD",
-                "Could not download the Hik OpenAPI snapshot URL.",
-            ) from exc
-        if response.status_code >= 400:
-            raise HikOpenApiError(
-                "DOWNLOAD",
-                f"Snapshot download returned HTTP {response.status_code}.",
-            )
-        return response.content or b""
+        # A temporary storage error does not require another NVR command.
+        # Bound both downloads, never forward the Token or log the signed URL.
+        for attempt in range(2):
+            try:
+                async with asyncio.timeout(7):
+                    response = await self._http.get(url)
+            except (httpx.HTTPError, TimeoutError) as exc:
+                if attempt:
+                    raise HikOpenApiError("DOWNLOAD", "Could not download the snapshot.") from exc
+            else:
+                if response.status_code < 400:
+                    return response.content or b""
+                if attempt or response.status_code not in (408, 500, 502, 503, 504):
+                    raise HikOpenApiError("DOWNLOAD", f"Snapshot download returned HTTP {response.status_code}.")
+            await asyncio.sleep(.35)
+        raise HikOpenApiError("DOWNLOAD", "Could not download the snapshot.")
 
     @staticmethod
     def _log_encrypted(serial: str, channel_no: int, *, flag: bool) -> None:

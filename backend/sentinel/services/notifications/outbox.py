@@ -121,6 +121,14 @@ async def camera_health(
         label = "Не удалось обновить токен Hik-Connect"
     elif code == "OPEN000555":
         label += " · OPEN000555"
+    elif status == "timeout":
+        label = {
+            "DOWNLOAD": "Не удалось скачать снимок из облака",
+            "NETWORK": "Сервер не получил ответ от Hik-Connect",
+            "QUOTA": "Очередь запросов Hik-Connect недоступна",
+            "STALE": "Hik-Connect повторяет старый снимок",
+        }.get(code, "Нет свежего снимка от Hik-Connect")
+        label += ". Повторяем автоматически"
     key = f"{tenant_id}:{camera_id}:{status[:16]}"
     redis = EventBus.get()._pub
     if redis is not None:

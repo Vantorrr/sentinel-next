@@ -20,6 +20,7 @@ from loguru import logger
 
 from sentinel.core.config import get_settings
 from sentinel.core.events import EventBus, EventType, SentinelEvent
+from sentinel.services.llm import book
 from sentinel.services.llm.redbook import REDBOOK_SUMMARY_PROMPT
 
 cfg = get_settings()
@@ -131,7 +132,9 @@ class SceneSummarizer:
     async def _summarize(self, tenant_id: str, location_id: str, events: list[dict[str, Any]]) -> None:
         if not events or not tenant_id or tenant_id == "__all__":
             return
-        if not (self._anthropic_client or self._openai_client):
+        # For salons with a private handbook, routine telemetry never needs paid inference.
+        if (not (self._anthropic_client or self._openai_client)
+                or (await asyncio.to_thread(book.status, tenant_id))["available"]):
             await self._rule_based_summary(tenant_id, location_id, events)
             return
 
@@ -215,9 +218,9 @@ class SceneSummarizer:
         if vips:
             parts.append("VIP-Гость зафиксирован.")
         if alerts and not staff_absent and not unattended:
-            parts.append(f"⚠ Нарушения стандартов Красной книги: {len(alerts)}.")
+            parts.append(f"Сигналов для разбора — {len(alerts)}.")
         if not parts:
-            parts.append(f"По Красной книге спокойно. Событий: {entries_count}.")
+            parts.append(f"Событий в интервале — {entries_count}. Сервисных замечаний в нём нет.")
 
         narrative = " ".join(parts)
         mood = "напряжённое" if (alerts or staff_absent or unattended) else ("позитивное" if vips else "нейтральное")

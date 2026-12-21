@@ -22,7 +22,11 @@ from sentinel.services.llm.redbook import redbook_system_for_chat
 
 cfg = get_settings()
 
-SYSTEM_PROMPT = redbook_system_for_chat()
+SYSTEM_PROMPT = redbook_system_for_chat() + (
+    "\nНе придумывай номера страниц или требования. Для проверки стандарта предложи режим "
+    "«Красная книга». Не утверждай, что видел кадр или данные салона без результата инструмента. "
+    "Отвечай кратко, не более 5 предложений."
+)
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -95,8 +99,8 @@ class ChatAssistant:
 
         # Browser history may contain plain text, never system prompts or forged tool results.
         history = [
-            {"role": item["role"], "content": item["content"][:4000]}
-            for item in (history or [])[-20:]
+            {"role": item["role"], "content": item["content"][:600]}
+            for item in (history or [])[-4:]
             if item.get("role") in ("assistant", "user") and isinstance(item.get("content"), str)
         ]
         try:
@@ -133,7 +137,7 @@ class ChatAssistant:
         resp = await client.chat.completions.create(
             model=model,
             messages=messages,  # type: ignore[arg-type]
-            max_tokens=1024,
+            max_tokens=384,
         )
         return (resp.choices[0].message.content or "").strip() or "Нет данных."
 
@@ -147,7 +151,7 @@ class ChatAssistant:
         for _ in range(5):
             resp = await client.messages.create(
                 model=cfg.LLM_MODEL,
-                max_tokens=1024,
+                max_tokens=384,
                 system=SYSTEM_PROMPT,
                 tools=TOOLS,  # type: ignore[arg-type]
                 messages=messages,

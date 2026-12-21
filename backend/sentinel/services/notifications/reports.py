@@ -77,7 +77,7 @@ def _camera_lines(
          f"{max(checks).astimezone(zone):%H:%M:%S}") if checks else "📕 Сейчас нет свежих проверок правил",
     ])
     statuses = {
-        "offline": "Нет связи с камерой", "timeout": "Снимок не получен вовремя",
+        "offline": "Нет связи с камерой", "timeout": "Ждём новый снимок от Hik-Connect",
         "connecting": "Ждём первый кадр", "encrypted": "Снимок зашифрован",
         "unreachable": "Камера недоступна", "online": "Нет свежего кадра",
     }
@@ -137,8 +137,10 @@ def _camera_lines(
         lines.append("На камерах без свежих снимков контроль приостановлен. За сбой штрафов нет.")
         if timeouts:
             lines.append("Проверьте изображение на регистраторе и в Hik-Connect.")
-        else:
+        elif any(c.get("stream_status") == "offline" and c.get("hik_channel_online") is False for c in cameras):
             lines.append("Проверьте питание камер и связь с регистратором.")
+        elif not retries:
+            lines.append("Проверяем поступление новых кадров автоматически.")
     if active < fresh:
         lines.append("Для камер с кадром без анализа проверьте статус ИИ в кабинете.")
     if active and not checks:

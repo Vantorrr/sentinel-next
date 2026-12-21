@@ -262,7 +262,7 @@ export function DashboardShell() {
             <h1>{nav[tab][0]}</h1>
             <span className="connection">
               <i className={connected ? "ok" : "off"} />
-              {connected ? "В сети" : "Переподключение"}
+              {connected ? "Лента в сети" : "Подключаем ленту"}
             </span>
             <div className="headActions">
               {showDate && (
@@ -441,7 +441,7 @@ export function DashboardShell() {
           canEdit={canEdit}
         />
       )}
-      {chat && <ChatDrawer onClose={() => setChat(false)} />}
+      {chat && <ChatDrawer tenantId={salon || undefined} onClose={() => setChat(false)} />}
     </div>
   );
 }

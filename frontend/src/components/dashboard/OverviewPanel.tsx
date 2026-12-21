@@ -23,7 +23,7 @@ import {
   type Remark,
   type Status,
 } from "@/lib/pilot";
-import { errorMessage, req, type Camera } from "@/lib/api";
+import { chatApi, errorMessage, req, type Camera } from "@/lib/api";
 import { Picture } from "./Picture";
 import type { Tab } from "./Sidebar";
 import toast from "react-hot-toast";
@@ -429,6 +429,87 @@ export function Modal({
   );
 }
 
+const timerQuestions: Record<string, string> = {
+  "RB-CH11-RECEPTION-EMPTY": "Может ли мастер подменить администратора?",
+  "RB-CH3-UNATTENDED": "Как приветствовать гостя при входе?",
+};
+
+function BookReference({ tenantId, question }: { tenantId: string; question: string }) {
+  const [available, setAvailable] = useState(false);
+  const [reply, setReply] = useState<Awaited<ReturnType<typeof chatApi.ask>>>();
+  const [failed, setFailed] = useState(false);
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    chatApi.bookStatus(tenantId, controller.signal).then(
+      (status) => {
+        if (!controller.signal.aborted) setAvailable(status.available);
+      },
+      () => setAvailable(false),
+    );
+    return () => {
+      controller.abort();
+      pending.current?.abort();
+    };
+  }, [tenantId]);
+
+  async function load() {
+    if (!available || pending.current || reply) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setFailed(false);
+    try {
+      const result = await chatApi.ask(question, [], "book", tenantId, controller.signal);
+      if (!controller.signal.aborted) setReply(result);
+    } catch {
+      if (!controller.signal.aborted) setFailed(true);
+    } finally {
+      pending.current = null;
+    }
+  }
+
+  if (!available) return null;
+  return (
+    <details
+      className="mt-2 border-t border-blue-100 pt-2 text-sm"
+      onToggle={(e) => {
+        if (e.currentTarget.open) void load();
+      }}
+    >
+      <summary className="font-semibold text-blue-700">Сверить с книгой</summary>
+      <div className="mt-2 space-y-2 text-slate-700">
+        <strong>{question}</strong>
+        {failed ? (
+          <div className="flex flex-wrap gap-2" role="alert">
+            Не удалось получить выдержку.
+            <button type="button" onClick={load}>Повторить</button>
+          </div>
+        ) : reply ? (
+          <>
+            <p className="whitespace-pre-wrap wrap-anywhere">{reply.answer}</p>
+            {reply.sources?.map((source, i) => (
+              <details key={i} className="group rounded-xl bg-white px-3 py-2 text-[13px]">
+                <summary className="font-medium text-rose-800">
+                  Страница {source.page}{source.ocr && " · Текст со скана"}
+                  <span className="mt-1 line-clamp-2 font-normal text-slate-600 wrap-anywhere group-open:hidden">
+                    {source.excerpt}
+                  </span>
+                </summary>
+                <blockquote className="mt-2 whitespace-pre-wrap wrap-anywhere">{source.excerpt}</blockquote>
+              </details>
+            ))}
+          </>
+        ) : (
+          <p role="status">Ищу выдержку…</p>
+        )}
+        <p className="text-xs text-slate-600">
+          Порог в секундах задан в настройках пилота. Сверьте ситуацию с кадрами и пояснениями сотрудников.
+        </p>
+      </div>
+    </details>
+  );
+}
+
 export function Review({
   item,
   close,
@@ -476,6 +557,7 @@ export function Review({
   const salon = salons.find((s) => s.id === item.tenant_id);
   const zone = item.timezone || salon?.timezone || timezone;
   const timer = isTimer(item);
+  const question = item.remark_code && timerQuestions[item.remark_code];
   return (
     <Modal title={item.title || "Замечание №" + item.id} close={close}>
       <div className="row flex-wrap">
@@ -531,6 +613,9 @@ export function Review({
             ? "Без штрафа"
             : `−${item.score_penalty} баллов`}
         </small>
+        {timer && question && item.tenant_id && (
+          <BookReference key={item.tenant_id + ":" + item.id} tenantId={item.tenant_id} question={question} />
+        )}
       </div>
       {item.status === "disputed" && item.score_penalty > 0 && (
         <p className="muted">

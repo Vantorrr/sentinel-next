@@ -463,7 +463,8 @@ async def import_hikconnect_camera(
         record.fps_inference = 10 if body.quality == 2 else 5
     record.enabled = True
     record.name = name[:255]
-    record.location_id = body.location_id
+    # The camera API returns the runtime ID with the tenant prefix already attached.
+    record.location_id = body.location_id.removeprefix(owner + "/") or "default"
     if existing is None:
         db.add(record)
     try:

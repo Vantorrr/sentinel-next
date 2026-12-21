@@ -39,7 +39,7 @@ const PRESETS: { id: CameraPreset; label: string; desc: string }[] = [
 const health: Record<string, string> = {
   online: "Онлайн",
   connecting: "Подключение",
-  timeout: "Таймаут",
+  timeout: "Ждём свежий снимок",
   encrypted: "Шифрование",
   unreachable: "Нет доступа",
   offline: "Офлайн",

@@ -345,10 +345,28 @@ export const analyticsApi = {
 // ── Chat ────────────────────────────────────────────────────────────────────
 
 export const chatApi = {
-  ask: (question: string, history: ChatMessage[]) =>
-    req<{ answer: string }>("/chat/", {
+  bookStatus: (tenantId?: string, signal?: AbortSignal) =>
+    req<{ available: boolean; pages: number; ocr_pages: number; chapters: number }>(
+      "/chat/book/status" + (tenantId ? "?tenant_id=" + encodeURIComponent(tenantId) : ""),
+      { signal, cache: "no-store" },
+    ),
+  ask: (
+    question: string,
+    history: ChatMessage[],
+    mode: "auto" | "book" = "auto",
+    tenantId?: string,
+    signal?: AbortSignal,
+  ) =>
+    req<{
+      answer: string;
+      sources?: { page: number; excerpt: string; ocr: boolean }[];
+      grounded?: boolean;
+      book_available?: boolean;
+    }>("/chat/", {
       method: "POST",
-      body: JSON.stringify({ question, history }),
+      body: JSON.stringify({ question, history, mode, tenant_id: tenantId || undefined }),
+      signal,
+      cache: "no-store",
     }),
 };
 

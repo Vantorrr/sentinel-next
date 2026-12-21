@@ -226,6 +226,7 @@ class PipelineManager:
                             poll_interval_sec=config.poll_interval_sec,
                         )
                         self._zone_trackers[config.id] = tracker
+                        reader.on_snapshot_gap = tracker.reset
                         processor = CameraProcessor(
                             reader=reader, detection_svc=self._detection,
                             tracking_svc=None, reid_svc=self._reid,
@@ -354,6 +355,14 @@ class PipelineManager:
         checked = tracker.last_timer_check if tracker else None
         live = state.status in {"online", "demo"} and state.frames_received > 0
         now = time.time()
+        status, last_error = state.status, state.last_error
+        if live and cam.snapshots and state.latest_jpeg_at:
+            age = now - datetime.fromisoformat(state.latest_jpeg_at).timestamp()
+            if age > max(30, cam.poll_interval_sec + 5):
+                # The capture can be in flight while an old JPEG remains available for review.
+                live = False
+                status = "timeout"
+                last_error = last_error or "Ожидаем свежий снимок от Hik-Connect"
         analyzing = bool(
             live and state.analysis_status in {"ready", "zones_only"}
             and state.last_analysis_ms and -5 <= now - state.last_analysis_ms / 1000 <= 30
@@ -384,10 +393,10 @@ class PipelineManager:
             "frame_width": state.frame_width,
             "frame_height": state.frame_height,
             "running": live,
-            "stream_status": state.status,
+            "stream_status": status,
             "frames_received": state.frames_received,
             "last_frame_at": state.latest_jpeg_at or state.last_frame_at,
-            "last_error": redact_text(state.last_error),
+            "last_error": redact_text(last_error),
             "host_class": state.host_class,
             "requirement": state.requirement,
         }
