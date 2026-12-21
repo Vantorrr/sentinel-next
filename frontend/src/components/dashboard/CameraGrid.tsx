@@ -1,13 +1,17 @@
 "use client";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import {
   ArrowUpRight,
   CheckCircle2,
+  CircleAlert,
   ChevronRight,
   Cloud,
   Loader2,
+  LockKeyhole,
+  MapPin,
   Maximize,
   Plus,
+  RefreshCw,
   Trash2,
   Wifi,
   WifiOff,
@@ -39,6 +43,7 @@ const health: Record<string, string> = {
   encrypted: "Шифрование",
   unreachable: "Нет доступа",
   offline: "Офлайн",
+  unknown: "Статус неизвестен",
 };
 const analysis: Record<string, string> = {
   ready: "Анализ активен",
@@ -63,8 +68,20 @@ type Props = {
   timezone: string;
   admin: boolean;
   ready: boolean;
+  onZones?: (cameraId: string) => void;
 };
-export function CameraGrid({ cameras, compact, full, salons, salon, reload, timezone, admin, ready }: Props) {
+export function CameraGrid({
+  cameras,
+  compact,
+  full,
+  salons,
+  salon,
+  reload,
+  timezone,
+  admin,
+  ready,
+  onZones,
+}: Props) {
   const [id, expand] = useState(""),
     [adding, add] = useState(false),
     [filter, setFilter] = useState("all");
@@ -175,7 +192,8 @@ export function CameraGrid({ cameras, compact, full, salons, salon, reload, time
               ? "Снимок от " + new Date(selected.last_frame_at).toLocaleString("ru", { timeZone: timezone })
               : "Нет доступного снимка"}{" "}
             {selected.hik_channel && ` · Канал ${selected.hik_channel}`}
-            {selected.hik_channel && selected.stream_status === "online" &&
+            {selected.hik_channel &&
+              selected.stream_status === "online" &&
               ` · Опрос раз в ${selected.poll_interval_sec} с`}
           </p>
           {selected.stream_status === "online" && (
@@ -197,9 +215,7 @@ export function CameraGrid({ cameras, compact, full, salons, salon, reload, time
           {selected.last_error && (
             <p className="notice err">
               {selected.last_error.replace(/[.\s]+$/, "")}.{" "}
-              {selected.retry_in_sec
-                ? `Повтор через ${selected.retry_in_sec} с. `
-                : ""}
+              {selected.retry_in_sec ? `Повтор через ${selected.retry_in_sec} с. ` : ""}
               {selected.stream_status !== "online" &&
                 "Без свежих снимков проверка приостановлена. Баллы за сбой не снимаются."}
             </p>
@@ -217,10 +233,8 @@ export function CameraGrid({ cameras, compact, full, salons, salon, reload, time
           salon={salon}
           salons={salons}
           onClose={() => add(false)}
-          onAdded={() => {
-            add(false);
-            reload();
-          }}
+          onAdded={reload}
+          onZones={onZones}
         />
       )}
     </section>
@@ -228,168 +242,459 @@ export function CameraGrid({ cameras, compact, full, salons, salon, reload, time
 }
 
 type Team = { id: string; requests_per_sec: number; budget: number; cameras: number };
-function HikConnectImport({ owner, onImported }: { owner: string; onImported: (cam: CameraInfo) => void }) {
-  const [teams, setTeams] = useState<Team[]>([]),
-    [team, setTeam] = useState("");
-  const [devices, setDevices] = useState<HikDevice[]>([]),
-    [channels, setChannels] = useState<HikCamera[]>([]);
-  const [device, setDevice] = useState(""),
-    [ch, setCh] = useState(0),
-    [interval, setIntervalSec] = useState(5),
-    [name, setName] = useState("");
-  const [busy, run] = useState(false),
-    [error, setError] = useState("");
+type ImportChannel = Omit<HikCamera, "status"> & {
+  status: HikCamera["status"] | "unknown";
+  binding: { tenant_id: string; name: string; enabled: boolean } | null;
+};
+type Inventory = {
+  source: "openapi" | "app";
+  cameras: ImportChannel[];
+};
+type ImportProps = {
+  target: Salon;
+  salons: Salon[];
+  busy: boolean;
+  setBusy: (busy: boolean) => void;
+  onClose: () => void;
+  onImported: () => void;
+  onZones?: Props["onZones"];
+};
+function HikConnectImport(props: ImportProps) {
+  const [teams, setTeams] = useState<Team[]>([]);
+  const [team, setTeam] = useState("");
+  const [device, setDevice] = useState("");
+  const [data, setData] = useState<(Inventory & { devices: HikDevice[] }) | null>(null);
+  const [error, setError] = useState("");
+  const [reload, setReload] = useState(0);
+  const [inventoryChanged, setInventoryChanged] = useState(false);
   useEffect(() => {
-    req<{ teams: Team[] }>("/hikconnect/teams")
-      .then((r) => {
-        setTeams(r.teams);
-        setTeam(r.teams[0]?.id || "waithaispa");
-      })
-      .catch((e) => setError(errorMessage(e)));
-  }, []);
-  useEffect(() => {
-    if (!team) return;
-    let alive = true;
-    const query = "?team=" + encodeURIComponent(team);
-    Promise.all([
-      req<{ devices: HikDevice[] }>("/hikconnect/devices" + query),
-      req<{ cameras: HikCamera[] }>("/hikconnect/cameras" + query),
-    ])
-      .then(([d, c]) => {
-        if (alive) {
-          setDevices(d.devices);
-          setChannels(c.cameras);
-          setError(d.devices.length ? "" : "Нет доступных устройств");
-        }
-      })
-      .catch((e) => {
-        if (alive) setError(errorMessage(e));
-      });
-    return () => {
-      alive = false;
-    };
-  }, [team]);
-  const account = teams.find((t) => t.id === team);
-  const choices = channels.filter((c) => c.device_serial === device);
-  async function submit() {
-    run(true);
-    try {
-      const result = await hikconnectApi.importCamera({
-        tenant_id: owner,
-        hik_team: team,
-        device_serial: device,
-        channel_no: ch,
-        name: name || choices.find((x) => x.channel_no === ch)?.name,
-        poll_interval_sec: interval,
-      });
-      toast.success("Камера сохранена. Проверьте зоны на первом снимке.");
-      onImported(result);
-    } catch (e) {
-      setError(errorMessage(e));
-    } finally {
-      run(false);
+    const controller = new AbortController();
+    const opts = { signal: controller.signal };
+    async function load() {
+      const result = await req<{ teams: Team[] }>("/hikconnect/teams", opts);
+      if (controller.signal.aborted) return;
+      setTeams(result.teams);
+      // The app login remains available when no OpenAPI account is configured.
+      const current = team || result.teams[0]?.id || "waithaispa";
+      const query = "?team=" + encodeURIComponent(current);
+      const [d, c] = await Promise.all([
+        req<{ devices: HikDevice[] }>("/hikconnect/devices" + query, opts),
+        req<Inventory>("/hikconnect/cameras" + query + "&include_bindings=true", opts),
+      ]);
+      if (controller.signal.aborted) return;
+      setInventoryChanged(false);
+      setData({ ...c, devices: d.devices });
+      setDevice((previous) =>
+        d.devices.some((dev) => dev.serial === previous)
+          ? previous
+          : d.devices.length === 1
+            ? d.devices[0].serial
+            : "",
+      );
     }
+    load().catch((e) => {
+      if (!controller.signal.aborted) setError(errorMessage(e));
+    });
+    return () => controller.abort();
+  }, [team, reload]);
+
+  function refresh() {
+    setError("");
+    setData(null);
+    setReload((n) => n + 1);
   }
+  const current = team || teams[0]?.id || "waithaispa";
+  const account = teams.find((a) => a.id === current);
+  // One recorder channel can appear under multiple Hik-Connect area IDs.
+  const channels = [
+    ...new Map(
+      data?.cameras.filter((c) => c.device_serial === device).map((c) => [c.channel_no, c]),
+    ).values(),
+  ].sort((a, b) => a.channel_no - b.channel_no);
   return (
-    <div className="form">
+    <>
       {teams.length > 1 && (
         <label>
           Команда Hik-Connect
           <select
-            value={team}
+            value={current}
+            disabled={props.busy}
             onChange={(e) => {
               setTeam(e.target.value);
               setDevice("");
-              setDevices([]);
-              setChannels([]);
-              setCh(0);
+              setData(null);
+              setError("");
             }}
           >
             {teams.map((t) => (
-              <option key={t.id}>{t.id}</option>
-            ))}
-          </select>
-        </label>
-      )}
-      {devices.length > 0 ? (
-        <label>
-          Регистратор
-          <select
-            value={device}
-            onChange={(e) => {
-              setDevice(e.target.value);
-              setCh(0);
-              setName("");
-            }}
-          >
-            <option value="">Выберите устройство</option>
-            {devices.map((d) => (
-              <option value={d.serial} key={d.serial}>
-                {d.name} · {d.serial}
+              <option key={t.id} value={t.id}>
+                {t.id}
               </option>
             ))}
           </select>
         </label>
+      )}
+      {error ? (
+        <div className="notice err" role="alert">
+          {error}
+          <button onClick={refresh} className="mt-2">
+            <RefreshCw size={14} />
+            Повторить запрос
+          </button>
+        </div>
+      ) : !data ? (
+        <p className="muted flex items-center gap-2" role="status">
+          <Loader2 size={16} className="animate-spin" /> Получаем список камер…
+        </p>
+      ) : !data.devices.length ? (
+        <div className="notice">
+          В этой команде нет регистраторов.<button onClick={refresh}>Обновить список</button>
+        </div>
       ) : (
-        !error && <span className="muted">Получаем регистраторы…</span>
-      )}
-      {device && (
-        <label>
-          Канал
-          <select
-            value={ch}
-            onChange={(e) => {
-              setCh(+e.target.value);
-              setName("");
-            }}
-          >
-            <option value={0}>Выберите канал</option>
-            {choices.map((c) => (
-              <option key={c.camera_id} value={c.channel_no}>
-                {c.channel_no} · {c.name} · {health[c.status]}
-              </option>
-            ))}
-          </select>
-        </label>
-      )}
-      {!!ch && (
         <>
           <label>
-            Название
-            <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Например, Ресепшен" />
+            Регистратор
+            <select
+              value={device}
+              disabled={props.busy}
+              onChange={(e) => {
+                setDevice(e.target.value);
+                if (inventoryChanged) refresh();
+              }}
+            >
+              <option value="">Выберите устройство</option>
+              {data.devices.map((d) => (
+                <option value={d.serial} key={d.serial}>
+                  {d.name} · {d.serial}
+                </option>
+              ))}
+            </select>
           </label>
-          <label>
-            Интервал снимков, с
-            <input
-              type="number"
-              value={interval}
-              min={3}
-              max={30}
-              onChange={(e) => setIntervalSec(+e.target.value)}
-            />
-          </label>
+          {device &&
+            (channels.length ? (
+              <ChannelPicker
+                {...props}
+                key={device}
+                onImported={() => {
+                  setInventoryChanged(true);
+                  props.onImported();
+                }}
+                channels={channels}
+                account={account}
+                team={current}
+                snapshots={data.source === "openapi"}
+                refresh={refresh}
+              />
+            ) : (
+              <div className="notice">
+                У регистратора нет доступных каналов.<button onClick={refresh}>Обновить список</button>
+              </div>
+            ))}
         </>
       )}
-      {account && (
-        <p className="muted">
-          {account.cameras} камер в команде · {account.requests_per_sec} из {account.budget} запросов/с
-          {interval > 0 && account.requests_per_sec + 1 / interval > account.budget && (
-            <span className="err">
-              {" "}
-              При такой нагрузке снимки будут приходить реже. Выберите другую команду или увеличьте интервал.
+    </>
+  );
+}
+
+type ChannelResult = { camera: CameraInfo; error?: never } | { camera?: never; error: string };
+
+function ChannelPicker({
+  target,
+  salons,
+  busy,
+  setBusy,
+  onImported,
+  onClose,
+  onZones,
+  team,
+  channels,
+  account,
+  snapshots,
+  refresh,
+}: ImportProps & {
+  channels: ImportChannel[];
+  account?: Team;
+  team: string;
+  snapshots: boolean;
+  refresh: () => void;
+}) {
+  const [interval, setIntervalSec] = useState("5");
+  const [names, setNames] = useState<Record<number, string>>({});
+  const [results, setResults] = useState<Record<number, ChannelResult> | null>(null);
+  const seconds = Number(interval);
+  const valid = Number.isInteger(seconds) && seconds >= 3 && seconds <= 30;
+  const free = channels.filter((c) => !c.binding);
+  const selected = free.filter((c) => names[c.channel_no] !== undefined);
+  const all = selected.length === free.length;
+  const load = account && valid ? account.requests_per_sec + selected.length / seconds : 0;
+  const excess = account && load > account.budget;
+  const nameOf = (c: ImportChannel) => names[c.channel_no]?.trim() || c.name.slice(0, 255);
+  const successful = selected.filter((c) => results?.[c.channel_no]?.camera);
+  const failed = selected.filter((c) => results?.[c.channel_no]?.error);
+  const done = successful.length + failed.length;
+
+  function choose(channels: ImportChannel[]) {
+    setNames(Object.fromEntries(channels.map((c) => [c.channel_no, names[c.channel_no] ?? c.name])));
+  }
+
+  async function submit(batch: ImportChannel[]) {
+    if (busy || !batch.length || !valid) return;
+    setBusy(true);
+    const next = { ...results };
+    for (const c of batch) delete next[c.channel_no];
+    setResults({ ...next });
+    let changed = false;
+    try {
+      // Keep requests sequential. Each server-side import rechecks tenant, channel and limits.
+      for (const c of batch) {
+        const payload = {
+          tenant_id: target.id,
+          hik_team: team,
+          device_serial: c.device_serial,
+          channel_no: c.channel_no,
+          name: nameOf(c),
+          poll_interval_sec: seconds,
+          create_only: true,
+        };
+        try {
+          const camera = await hikconnectApi.importCamera(payload);
+          next[c.channel_no] = { camera };
+          changed = true;
+        } catch (e) {
+          next[c.channel_no] = { error: errorMessage(e) || "Не удалось подключить канал" };
+        }
+        setResults({ ...next });
+      }
+    } finally {
+      setBusy(false);
+      if (changed) onImported();
+    }
+  }
+
+  if (results)
+    return (
+      <>
+        <div className="space-y-2" role="status" aria-live="polite">
+          <div className="row">
+            <strong>
+              {busy ? "Подключаем каналы" : failed.length ? "Проверьте результат" : "Камеры добавлены"}
+            </strong>
+            <span className="muted tabular-nums">
+              {done} из {selected.length}
             </span>
+          </div>
+          <progress
+            className="w-full h-2 accent-[var(--accent)]"
+            value={done}
+            max={selected.length}
+            aria-label="Обработано каналов"
+          />
+          <p className="muted">
+            Добавлено {successful.length} · Ошибок {failed.length}
+          </p>
+        </div>
+        <ul className="divide-y divide-[var(--line)] max-h-[34dvh] overflow-y-auto">
+          {selected.map((c) => {
+            const result = results[c.channel_no];
+            const id = result?.camera?.id;
+            return (
+              <li key={c.channel_no} className="flex items-center gap-2 py-3 flex-wrap">
+                {id ? (
+                  <CheckCircle2 size={18} className="good" />
+                ) : result?.error ? (
+                  <CircleAlert size={18} className="err" />
+                ) : (
+                  <Loader2 className="animate-spin muted" size={16} />
+                )}
+                <div className="flex-1 min-w-32 break-words">
+                  <strong>
+                    №{c.channel_no} · {nameOf(c)}
+                  </strong>
+                  {result?.error && <p className="err text-xs mt-1">{result.error}</p>}
+                </div>
+                {id && onZones && (
+                  <button
+                    className="outlineBtn"
+                    disabled={busy}
+                    onClick={() => {
+                      onClose();
+                      onZones(id);
+                    }}
+                  >
+                    Разметить зоны
+                    <ArrowUpRight size={14} />
+                  </button>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+        {!busy && successful.length > 0 && (
+          <p className="muted">Разметка станет доступна после первого снимка.</p>
+        )}
+        <div className="row flex-wrap">
+          <button className="link" disabled={busy} onClick={refresh}>
+            К списку каналов
+          </button>
+          {!busy &&
+            (failed.length ? (
+              <button className="cta" onClick={() => submit(failed)}>
+                <RefreshCw size={16} />
+                Повторить неудачные ({failed.length})
+              </button>
+            ) : (
+              <button className="cta" onClick={onClose}>
+                Готово
+              </button>
+            ))}
+        </div>
+      </>
+    );
+
+  return (
+    <>
+      <div className="space-y-2">
+        <div className="row flex-wrap">
+          <strong>
+            Каналы · выбрано {selected.length} из {free.length}
+          </strong>
+          {free.length > 0 && (
+            <button className="link" onClick={() => choose(all ? [] : free)}>
+              {all ? "Снять выбор" : "Выбрать все"}
+            </button>
           )}
-        </p>
+        </div>
+        <div className="rounded-xl border border-[var(--line)] divide-y divide-[var(--line)] max-h-[30dvh] overflow-y-auto">
+          {channels.map((c) => {
+            const n = c.channel_no;
+            const checked = names[n] !== undefined;
+            const bound = c.binding;
+            const ownerName =
+              bound &&
+              (bound.tenant_id === target.id
+                ? "Этот салон"
+                : salons.find((s) => s.id === bound.tenant_id)?.name || "Другой салон");
+            return (
+              <div
+                key={n}
+                className={checked ? "bg-[var(--accent-dim)]" : bound ? "bg-slate-50" : "hover:bg-slate-50"}
+              >
+                <label
+                  className={"row p-3 " + (bound ? "cursor-not-allowed text-slate-500" : "cursor-pointer")}
+                >
+                  <input
+                    type="checkbox"
+                    className="shrink-0"
+                    disabled={!!bound}
+                    checked={checked}
+                    onChange={() => {
+                      const next = { ...names };
+                      if (checked) delete next[n];
+                      else next[n] = c.name;
+                      setNames(next);
+                    }}
+                  />
+                  <span className="flex-1 min-w-0 break-words">
+                    <strong>
+                      №{n} · {c.name}
+                    </strong>
+                    {bound && (
+                      <span className="flex gap-1 items-start mt-1 text-xs">
+                        <LockKeyhole size={13} />
+                        <span>
+                          Закреплено · {ownerName} · {bound.name}
+                          {!bound.enabled && " · отключена"}
+                        </span>
+                      </span>
+                    )}
+                  </span>
+                  <span className={"text-xs " + (c.status === "online" ? "good" : "text-slate-500")}>
+                    {health[c.status]}
+                  </span>
+                </label>
+                {checked && (
+                  <div className="pl-10 pr-3 pb-3">
+                    <input
+                      type="text"
+                      className="w-full"
+                      aria-label={"Название камеры на канале " + n}
+                      placeholder={c.name}
+                      maxLength={255}
+                      value={names[n]}
+                      onChange={(e) => setNames({ ...names, [n]: e.target.value })}
+                    />
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+        {!free.length && <p className="muted">Все каналы уже закреплены за салонами.</p>}
+        {selected.some((c) => c.status !== "online") && (
+          <p className="muted">Для каналов без связи анализ начнётся после получения снимка.</p>
+        )}
+      </div>
+      {snapshots && free.length > 0 && (
+        <div className="space-y-2">
+          <div className="row flex-wrap">
+            <label className="row">
+              Интервал, с
+              <input
+                className="w-20"
+                type="number"
+                step={1}
+                min={3}
+                max={30}
+                value={interval}
+                onChange={(e) => setIntervalSec(e.target.value)}
+              />
+            </label>
+            {account && valid && (
+              <div className="flex-1 min-w-40" aria-live="polite">
+                <div className="row">
+                  <small className="break-all">
+                    {account.id} · камер {account.cameras} → {account.cameras + selected.length}
+                  </small>
+                  <strong className="tabular-nums text-xs whitespace-nowrap">
+                    {load.toFixed(2)} / {account.budget} зап/с
+                  </strong>
+                </div>
+                <div className="mt-2 h-1.5 rounded-full bg-slate-100 overflow-hidden">
+                  <div
+                    className={excess ? "h-full bg-amber-500" : "h-full bg-[var(--accent)]"}
+                    style={{ width: Math.min(100, (100 * load) / account.budget) + "%" }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+          {!valid && (
+            <p className="err" role="alert">
+              Укажите целое число от 3 до 30 секунд.
+            </p>
+          )}
+          {excess && (
+            <p className="text-sm text-amber-800" role="status">
+              Нагрузка превысит лимит команды. Снимки будут приходить реже. Увеличьте интервал или выберите
+              меньше каналов.
+            </p>
+          )}
+        </div>
       )}
-      {error && <p className="err">{error}</p>}
-      <button
-        className="cta"
-        onClick={submit}
-        disabled={!ch || !owner || interval < 3 || interval > 30 || busy}
-      >
-        {busy ? "Сохраняем…" : "Подключить канал"}
-      </button>
-    </div>
+      <div className="row flex-wrap">
+        <button className="link" onClick={refresh}>
+          <RefreshCw size={15} />
+          Обновить список
+        </button>
+        <button
+          className="cta"
+          disabled={!selected.length || !valid || busy}
+          onClick={() => submit(selected)}
+        >
+          <Plus size={16} /> Подключить{selected.length > 0 ? " (" + selected.length + ")" : ""}
+        </button>
+      </div>
+    </>
   );
 }
 function buildRtspUrl(
@@ -420,20 +725,22 @@ function AddCameraModal({
   salon,
   onClose,
   onAdded,
+  onZones,
 }: {
   salons: Salon[];
   salon: string;
   onClose: () => void;
-  onAdded: (cam: {
-    id: string;
-    name: string;
-    url: string;
-    location_id: string;
-    enabled: boolean;
-    running: boolean;
-  }) => void;
+  onAdded: () => void;
+  onZones?: Props["onZones"];
 }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const node = dialog.current;
+    node?.showModal();
+    return () => node?.close();
+  }, []);
   const [owner, setOwner] = useState(salon);
+  const target = salons.find((s) => s.id === owner);
   const [mode, setMode] = useState<"rtsp" | "cloud">("cloud");
   const [preset, setPreset] = useState<CameraPreset>("hikvision");
   const [ip, setIp] = useState("");
@@ -496,7 +803,8 @@ function AddCameraModal({
       } else {
         toast(`Камера «${cam.name}» сохранена. Онлайн только после первого кадра.`);
       }
-      onAdded(cam);
+      onAdded();
+      onClose();
     } catch (err: unknown) {
       toast.error(errorMessage(err));
     } finally {
@@ -505,60 +813,77 @@ function AddCameraModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 modal-backdrop" onClick={onClose}>
-      <div
-        className="w-full max-w-lg glass-card p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex items-center justify-between">
-          <h3 className="font-bold text-lg" style={{ color: "var(--text)" }}>
-            Подключить камеру
-          </h3>
-          <button onClick={onClose} className="p-1" style={{ color: "var(--text-dim)" }}>
-            <X size={18} />
+    <dialog
+      ref={dialog}
+      aria-label="Подключить камеры"
+      style={{ width: mode === "cloud" ? 610 : 545 }}
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!submitting) onClose();
+      }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget && !submitting) onClose();
+      }}
+    >
+      <div className="form">
+        <div className="row">
+          <h2>Подключить камеры</h2>
+          <button onClick={onClose} disabled={submitting} className="square" aria-label="Закрыть">
+            <X size={20} />
           </button>
         </div>
-
-        <label className="form">
-          Салон
-          <select value={owner} onChange={(e) => setOwner(e.target.value)}>
-            <option value="">Выберите салон</option>
-            {salons.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <div className="grid grid-cols-2 gap-2">
+        {salon ? (
+          <div className="flex items-center gap-2 min-w-0">
+            <MapPin className="text-[var(--accent)]" size={17} />
+            <span className="muted">Салон</span>
+            <strong className="break-words min-w-0">{target?.name || "Загружаем салон…"}</strong>
+          </div>
+        ) : (
+          <label>
+            Салон
+            <select value={owner} onChange={(e) => setOwner(e.target.value)} disabled={submitting}>
+              <option value="">Выберите салон</option>
+              {salons.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <div className="seg">
           <button
+            disabled={submitting}
             onClick={() => setMode("cloud")}
-            className="flex items-center justify-center gap-2 py-2.5 rounded-xl text-sm font-medium transition-all"
-            style={{
-              background: mode === "cloud" ? "var(--accent-dim)" : "var(--surface-2)",
-              color: mode === "cloud" ? "var(--accent)" : "var(--text-dim)",
-              border: mode === "cloud" ? "1px solid rgba(0,229,255,0.25)" : "1px solid transparent",
-            }}
+            className={mode === "cloud" ? "on" : ""}
+            aria-pressed={mode === "cloud"}
           >
-            <Cloud size={16} />
-            Hik-Connect Cloud
+            <Cloud size={16} /> Hik-Connect
           </button>
           <button
+            disabled={submitting}
             onClick={() => setMode("rtsp")}
-            className="flex items-center justify-center gap-2 py-2.5 rounded-xl text-sm font-medium transition-all"
-            style={{
-              background: mode === "rtsp" ? "var(--accent-dim)" : "var(--surface-2)",
-              color: mode === "rtsp" ? "var(--accent)" : "var(--text-dim)",
-              border: mode === "rtsp" ? "1px solid rgba(0,229,255,0.25)" : "1px solid transparent",
-            }}
+            className={mode === "rtsp" ? "on" : ""}
+            aria-pressed={mode === "rtsp"}
           >
-            <Wifi size={16} />
-            RTSP (напрямую)
+            <Wifi size={16} /> RTSP
           </button>
         </div>
-
-        {mode === "cloud" && <HikConnectImport owner={owner} onImported={(cam) => onAdded(cam)} />}
-
+        {mode === "cloud" &&
+          (target ? (
+            <HikConnectImport
+              key={target.id}
+              target={target}
+              salons={salons}
+              onImported={onAdded}
+              onClose={onClose}
+              onZones={onZones}
+              busy={submitting}
+              setBusy={setSubmitting}
+            />
+          ) : (
+            <p className="muted">Выберите салон, чтобы посмотреть доступные каналы.</p>
+          ))}
         {mode === "rtsp" && (
           <>
             {/* Preset selector */}
@@ -880,6 +1205,6 @@ function AddCameraModal({
           </>
         )}
       </div>
-    </div>
+    </dialog>
   );
 }

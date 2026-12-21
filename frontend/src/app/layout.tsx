@@ -3,6 +3,7 @@ import "@fontsource-variable/inter";
 import "@fontsource-variable/manrope";
 import "./globals.css";
 import "./console.css";
+import "./onboarding.css";
 
 import { WsProvider } from "@/components/providers/WsProvider";
 import { ToastProvider } from "@/components/providers/ToastProvider";

@@ -115,6 +115,15 @@ export interface TenantSummary {
   users_count: number;
   agents_count: number;
   visits_today: number;
+  personal_keys: number;
+  owner_keys: number;
+  shift_chats: number;
+  confirmed_chats: number;
+  reception_camera_ids: string[];
+  entrance_camera_ids: string[];
+  timezone: string;
+  closed: boolean;
+  working_now: boolean;
 }
 
 export interface TenantDetail extends TenantSummary {
@@ -144,7 +153,10 @@ async function adminReq<T>(path: string, opts?: RequestInit): Promise<T> {
   if (res.status === 401 || res.status === 403) {
     throw new Error("Access denied");
   }
-  if (!res.ok) throw new Error(`Admin API error ${res.status}`);
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(typeof body?.detail === "string" ? body.detail : "Проверьте данные и повторите попытку.");
+  }
   if (res.status === 204) return undefined as T;
   return res.json() as Promise<T>;
 }
@@ -153,7 +165,7 @@ export const adminApi = {
   stats: () => adminReq<GlobalStats>("/admin/stats"),
   listTenants: () => adminReq<TenantSummary[]>("/admin/tenants"),
   getTenant: (id: string) => adminReq<TenantDetail>(`/admin/tenants/${id}`),
-  createTenant: (data: { name: string; slug: string; plan?: string; max_cameras?: number; contact_email?: string }) =>
+  createTenant: (data: { name: string; slug: string; plan?: string; max_cameras?: number; contact_email?: string; hours?: import("./pilot").Plan }) =>
     adminReq<{ id: string; name: string; slug: string; api_key: string }>("/admin/tenants", {
       method: "POST",
       body: JSON.stringify(data),
@@ -352,6 +364,7 @@ export interface Camera {
   analysis_status?: string;
   analysis_active?: boolean;
   rules_active?: boolean;
+  entry_reception_checks?: string[];
   last_rule_check_at?: string | null;
   zones_configured?: boolean | null;
   hik_channel_online?: boolean | null;

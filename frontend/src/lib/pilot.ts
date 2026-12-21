@@ -1,9 +1,10 @@
 import type { Alert } from "./api";
 
 export type Status = "new" | "acknowledged" | "resolved" | "false_positive" | "disputed";
-export type Salon = { id: string; name: string };
+export type Salon = { id: string; name: string; timezone?: string };
 export type Remark = Alert & {
   tenant_id: string;
+  timezone?: string;
   title?: string;
   status: Status;
   zone_name?: string;
@@ -16,7 +17,8 @@ export type Remark = Alert & {
   resolved_at?: string;
   resolution_note?: string;
   escalated_level: number;
-  ended_at?: string;
+  last_seen_at?: string | null;
+  ended_at?: string | null;
   score_penalty: number;
   vlm_verdict?: { status: string; confidence?: number; reason: string };
 };

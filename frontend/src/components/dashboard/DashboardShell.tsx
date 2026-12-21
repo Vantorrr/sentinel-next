@@ -1,8 +1,8 @@
 "use client";
-import { useState, useCallback, useEffect, useRef } from "react";
+import { useState, useCallback, useEffect, useMemo, useRef } from "react";
 import { Bell, CalendarDays, ChevronDown, Menu, RefreshCw } from "lucide-react";
 import toast from "react-hot-toast";
-import { adminApi, authApi, camerasApi, errorMessage, req, type Camera } from "@/lib/api";
+import { adminApi, authApi, camerasApi, errorMessage, req, type Camera, type TenantSummary } from "@/lib/api";
 import {
   dayStart,
   dayString,
@@ -26,6 +26,7 @@ import { HeatmapView } from "./HeatmapView";
 import { PersonsPanel } from "./PersonsPanel";
 import { ZonesPanel } from "./ZonesPanel";
 import { AdminPanel } from "../admin/AdminPanel";
+import { SalonSetup } from "../admin/SalonSetup";
 import { ErrorBoundary } from "../ErrorBoundary";
 import { AnalyticsPanel } from "./AnalyticsPanel";
 export type { Tab } from "./Sidebar";
@@ -37,13 +38,30 @@ export function DashboardShell() {
     const link = new URLSearchParams(location.search).get("notifications") || "";
     return /^[a-zA-Z0-9_-]{1,80}$/.test(link) ? link : "";
   });
-  const [tab, setTab] = useState<Tab>(inviteSalon ? "notifications" : "overview"),
+  const [setup, setSetup] = useState(() => {
+    if (!superuser || typeof window === "undefined" || inviteSalon) return "";
+    const id = new URLSearchParams(location.search).get("setup") || "";
+    return /^[a-zA-Z0-9_-]{1,80}$/.test(id) ? id : "";
+  });
+  const [initialCamera, setInitialCamera] = useState("");
+  const directoryRequested =
+    superuser && typeof window !== "undefined" && new URLSearchParams(location.search).has("admin");
+  const [tab, setTab] = useState<Tab>(
+      inviteSalon ? "notifications" : setup ? "cameras" : directoryRequested ? "admin" : "overview",
+    ),
     [mobile, setMobile] = useState(false),
     [chat, setChat] = useState(false);
-  const [salon, setSalon] = useState(superuser ? inviteSalon : authApi.getUser()?.tenant_id || "");
-  const [salons, setSalons] = useState<Salon[]>(
-    superuser ? [] : [{ id: salon, name: authApi.getUser()?.tenant_name || "Мой салон" }],
+  const [salon, setSalon] = useState(superuser ? inviteSalon || setup : authApi.getUser()?.tenant_id || "");
+  const [directory, setDirectory] = useState<TenantSummary[]>();
+  const [directoryError, setDirectoryError] = useState(false);
+  const salons = useMemo<Salon[]>(
+    () =>
+      superuser
+        ? (directory || []).filter((t) => t.is_active && t.slug !== "legacy")
+        : [{ id: salon, name: authApi.getUser()?.tenant_name || "Мой салон" }],
+    [directory, superuser, salon],
   );
+  const setupSalon = directory?.find((t) => t.id === setup && t.is_active && t.slug !== "legacy");
   const [plan, setPlan] = useState<Plan>(defaultPlan),
     [date, setDate] = useState("");
   const timezone = plan.timezone,
@@ -77,26 +95,64 @@ export function DashboardShell() {
   const key = period + "-" + limit;
   const reload = useCallback(() => refresh((x) => x + 1), []);
   const go = (id: Tab) => {
+    if (id !== "admin" && new URLSearchParams(location.search).has("admin"))
+      history.replaceState(null, "", "/");
+    if (id !== "zones") setInitialCamera("");
+    if (setup && !["cameras", "zones", "book", "notifications", "schedule"].includes(id)) {
+      setSetup("");
+      history.replaceState(null, "", "/");
+    }
     setTab(id);
     setMobile(false);
     setFilter("");
     main.current?.scrollTo(0, 0);
   };
   function choose(id: string) {
-    if (inviteSalon) history.replaceState(null, "", "/");
+    if (inviteSalon || setup) history.replaceState(null, "", "/");
+    setSetup("");
+    setInitialCamera("");
     setSalon(id);
     setDate("");
     setPlan(defaultPlan);
     pick(null);
     setLimit(100);
   }
+  function startSetup(id: string) {
+    choose(id);
+    setSetup(id);
+    history.replaceState(null, "", "/?setup=" + encodeURIComponent(id));
+    go("cameras");
+    reload();
+  }
+  const watchDirectory = !!setup || tab === "admin";
   useEffect(() => {
-    if (superuser)
-      adminApi
-        .listTenants()
-        .then((x) => setSalons(x.filter((t) => t.is_active && t.slug !== "legacy")))
-        .catch(() => toast.error("Не удалось получить список салонов"));
-  }, [superuser, tab, rev]);
+    if (!superuser) return;
+    let active = true,
+      busy = false;
+    const load = async () => {
+      if (busy || document.hidden) return;
+      busy = true;
+      try {
+        const list = await adminApi.listTenants();
+        if (active) {
+          setDirectory(list);
+          setDirectoryError(false);
+        }
+      } catch {
+        if (active) setDirectoryError(true);
+      } finally {
+        busy = false;
+      }
+    };
+    void load();
+    const timer = watchDirectory ? setInterval(load, 10000) : undefined;
+    document.addEventListener("visibilitychange", load);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", load);
+    };
+  }, [superuser, watchDirectory, tab, rev]);
   useEffect(() => {
     let active = true;
     if (salon)
@@ -142,14 +198,14 @@ export function DashboardShell() {
       }
     };
     void load();
-    const timer = setInterval(load, tab === "cameras" ? 5000 : 15000);
+    const timer = setInterval(load, tab === "cameras" || setup || picked ? 5000 : 15000);
     document.addEventListener("visibilitychange", load);
     return () => {
       alive = false;
       clearInterval(timer);
       document.removeEventListener("visibilitychange", load);
     };
-  }, [key, period, scope, day, timezone, limit, tab, rev, lastEvent]);
+  }, [key, period, scope, day, timezone, limit, tab, rev, lastEvent, setup, picked]);
   useEffect(() => {
     if (!auto.current) {
       auto.current = true;
@@ -193,7 +249,6 @@ export function DashboardShell() {
         salon={salon}
         salons={salons}
         unread={unread}
-
         open={mobile}
         close={() => setMobile(false)}
         ask={() => setChat(true)}
@@ -234,6 +289,11 @@ export function DashboardShell() {
               </button>
             </div>
           </header>
+          {directoryError && (
+            <div className="notice err" role="alert">
+              Не удалось обновить список салонов. <button onClick={reload}>Повторить</button>
+            </div>
+          )}
           {error && (
             <div role="alert" className="notice err">
               Не удалось обновить данные. {error.slice(0, 120)}
@@ -244,6 +304,20 @@ export function DashboardShell() {
             </div>
           )}
           <ErrorBoundary>
+            {superuser && setupSalon && setup === salon && (
+              <SalonSetup
+                key={setup}
+                tenant={setupSalon}
+                cameras={cams}
+                go={go}
+                leave={() => {
+                  choose("");
+                  go("admin");
+                }}
+                tab={tab}
+                reload={reload}
+              />
+            )}
             <div className="bodyStack" key={tab + salon}>
               {tab === "overview" && (
                 <Metrics
@@ -266,6 +340,11 @@ export function DashboardShell() {
                   timezone={timezone}
                   admin={superuser}
                   ready={!!stats}
+                  onZones={(id) => {
+                    setInitialCamera(id);
+                    go("zones");
+                    reload();
+                  }}
                 />
               )}
               {(tab === "overview" || tab === "alerts") && (
@@ -291,14 +370,7 @@ export function DashboardShell() {
               )}
               {tab === "analytics" && (
                 <>
-                  <Report
-                    stats={stats}
-                    trend={trend || []}
-                    period={period}
-                    all={all}
-
-                    superuser={superuser}
-                  />
+                  <Report stats={stats} trend={trend || []} period={period} all={all} superuser={superuser} />
                   {!superuser && (
                     <details className="sheet">
                       <summary>Посещения и сводки</summary>
@@ -310,10 +382,11 @@ export function DashboardShell() {
               {(tab === "book" || tab === "schedule" || tab === "notifications") && (
                 <Settings
                   tab={tab}
-
                   scope={scope}
-
-                  setPlan={setPlan}
+                  setPlan={(p) => {
+                    setPlan(p);
+                    reload();
+                  }}
                   canEdit={canEdit}
                   cameras={cams}
                   salons={salons}
@@ -321,7 +394,15 @@ export function DashboardShell() {
                   superuser={superuser}
                 />
               )}
-              {tab === "zones" && <ZonesPanel salon={salon} cameras={cams} canEdit={canEdit} />}
+              {tab === "zones" && (
+                <ZonesPanel
+                  salon={salon}
+                  cameras={cams}
+                  canEdit={canEdit}
+                  initialCamera={initialCamera}
+                  onSaved={reload}
+                />
+              )}
               {tab === "events" && (
                 <div className="h-[75vh]">
                   <EventFeed />
@@ -331,6 +412,11 @@ export function DashboardShell() {
               {tab === "heatmap" && <HeatmapView />}
               {tab === "admin" && superuser && (
                 <AdminPanel
+                  tenants={directory || []}
+                  cameras={all}
+                  ready={!!directory && !!loaded}
+                  start={startSetup}
+                  refresh={reload}
                   openSalon={(id, tab) => {
                     choose(id);
                     go(tab);
@@ -343,7 +429,7 @@ export function DashboardShell() {
       </main>
       {picked && (
         <Review
-          item={picked}
+          item={rows.find((x) => x.id === picked.id) ?? picked}
           cams={all}
           salons={salons}
           close={() => {

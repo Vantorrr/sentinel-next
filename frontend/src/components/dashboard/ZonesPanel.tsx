@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type FormEvent, type PointerEvent } from "react";
-import { BookOpen, CameraOff, Check, Plus, ScanLine, Trash2, Undo2 } from "lucide-react";
+import { BookOpen, CameraOff, Check, Plus, RefreshCw, ScanLine, Trash2, Undo2 } from "lucide-react";
 import toast from "react-hot-toast";
 import { zonesApi, errorMessage, type Camera, type Zone } from "@/lib/api";
 import { usePicture } from "./Picture";
@@ -16,7 +16,21 @@ const types: Record<string, [string, string]> = {
   custom: ["Другая зона", "#70698F"],
 };
 
-type Props = { salon: string; cameras: Camera[]; canEdit: boolean };
+type Props = {
+  salon: string;
+  cameras: Camera[];
+  canEdit: boolean;
+  initialCamera?: string;
+  onSaved?: () => void;
+};
+const guide = [
+  ["entrance", "Путь гостя у двери. Таймер ожидания встречи."],
+  ["reception", "Общая зона стойки. Включите «Нужен сотрудник» для контроля отсутствия."],
+  ["staff_desk", "Только место администратора на том же кадре. Исключите проход для гостей."],
+] as const;
+function canDiscard(dirty: boolean) {
+  return !dirty || window.confirm("В зоне остались несохранённые изменения. Сбросить черновик и продолжить?");
+}
 type Shape = Pick<
   Zone,
   | "zone_type"
@@ -48,46 +62,111 @@ const cameraLabel = (cam: Camera) =>
     .filter(Boolean)
     .join(" · ");
 
-export function ZonesPanel({ salon, cameras, canEdit }: Props) {
-  const [selected, setSelected] = useState("");
+export function ZonesPanel({ salon, cameras, canEdit, initialCamera, onSaved }: Props) {
   const options = cameras.filter((c) => !salon || c.tenant_id === salon);
-  const camera = options.find((c) => c.id === selected) ?? options.find((c) => c.last_frame_at) ?? options[0];
-  if (!camera)
+  if (!options.length)
     return (
       <div className="sheet muted">
-        {canEdit ? "Сначала подключите камеру в разделе «Камеры»." : "Нет доступных камер."}
+        {initialCamera
+          ? "Ожидаем обновления списка камер…"
+          : canEdit
+            ? "Сначала подключите камеру в разделе «Камеры»."
+            : "Нет доступных камер."}
       </div>
     );
+  return (
+    <CameraPicker
+      key={salon}
+      cameras={options}
+      initialCamera={initialCamera}
+      canEdit={canEdit}
+      onSaved={onSaved}
+    />
+  );
+}
+
+function CameraPicker({ cameras, initialCamera, canEdit, onSaved }: Omit<Props, "salon">) {
+  const [selected, setSelected] = useState(
+    () =>
+      initialCamera ||
+      cameras.find((c) => c.stream_status === "online" && c.last_frame_at)?.id ||
+      cameras[0].id,
+  );
+  const [busy, setBusy] = useState(false);
+  const dirty = useRef(false);
+  const camera = cameras.find((c) => c.id === selected);
   return (
     <section className="sheet">
       <div className="row flex-wrap mb-5">
         <h2 className="text-lg font-semibold">Границы зон</h2>
         <select
           className="max-w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
-          value={camera.id}
+          value={camera?.id || ""}
+          disabled={busy}
           aria-label="Камера для настройки зон"
-          onChange={(e) => setSelected(e.target.value)}
+          onChange={(e) => {
+            if (canDiscard(dirty.current)) setSelected(e.target.value);
+          }}
         >
-          {options.map((c) => (
+          {!camera && <option value="">Выберите камеру</option>}
+          {cameras.map((c) => (
             <option key={c.id} value={c.id}>
               {cameraLabel(c)}
+              {c.stream_status !== "online" && " · без свежего кадра"}
             </option>
           ))}
         </select>
       </div>
-      <Editor key={camera.id} cam={camera} canEdit={canEdit} />
+      {camera ? (
+        <Editor
+          key={camera.id}
+          cam={camera}
+          canEdit={canEdit}
+          dirtyRef={dirty}
+          busy={busy}
+          setBusy={setBusy}
+          onSaved={onSaved}
+        />
+      ) : (
+        <p className="muted">
+          Выбранной камеры пока нет в списке. Дождитесь обновления или выберите другую камеру.
+        </p>
+      )}
     </section>
   );
 }
 
-function Editor({ cam, canEdit }: { cam: Camera; canEdit: boolean }) {
+function Editor({
+  cam,
+  canEdit,
+  dirtyRef,
+  busy,
+  setBusy,
+  onSaved,
+}: {
+  cam: Camera;
+  canEdit: boolean;
+  dirtyRef: { current: boolean };
+  busy: boolean;
+  setBusy: (busy: boolean) => void;
+  onSaved?: () => void;
+}) {
   const id = encodeURIComponent(cam.id);
   const path = !cam.last_frame_at ? undefined : "/cameras/" + id + "/snapshot";
-  const src = usePicture(path, cam.last_frame_at);
+  const [retry, setRetry] = useState(0);
+  const stamp = cam.last_frame_at + "-" + retry;
+  const src = usePicture(path, stamp);
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 5000);
+    return () => window.clearInterval(timer);
+  }, []);
   const [zones, setZones] = useState<Shape[]>([]);
   const [draft, setDraft] = useState<Shape>();
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
+  const [preview, setPreview] = useState<Shape[]>();
+  const [loadedStamp, setLoadedStamp] = useState("");
+  const [loadFailed, setLoadFailed] = useState(false);
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
   const [dimensions, setDimensions] = useState<number[]>();
@@ -96,11 +175,36 @@ function Editor({ cam, canEdit }: { cam: Camera; canEdit: boolean }) {
   const width = dimensions?.[0] || cam.frame_width || 1920;
   const height = dimensions?.[1] || cam.frame_height || 1080;
   const hasImage = !!src;
+  const timestamp = Date.parse(cam.last_frame_at || "");
+  const maxAge = Math.max(60, (cam.poll_interval_sec || 5) * 3) * 1000;
+  const fresh = cam.stream_status === "online" && Math.abs(now - timestamp) < maxAge;
+  const ready = fresh && hasImage && stamp === loadedStamp;
   const selected = draft ?? zones[0];
+  const original = zones.find((z) => z.id === selected?.id);
+  const dirty = !!draft && JSON.stringify(original) !== JSON.stringify(draft);
   const vertices = selected?.polygon ?? [];
   const color = selected ? (types[selected.zone_type]?.[1] ?? "#236BE8") : "#236BE8";
-  const editable = canEdit && !busy && !loading;
-  const drawing = editable && !!selected && hasImage;
+  const editable = canEdit && !busy && !loading && !loadFailed && !preview;
+  const drawing = editable && !!selected && ready;
+  const needsImage =
+    !original ||
+    (!original.is_active && selected?.is_active) ||
+    original.zone_type !== selected?.zone_type ||
+    original.polygon !== selected?.polygon;
+
+  useEffect(() => {
+    dirtyRef.current = dirty;
+    if (!dirty) return;
+    function warn(e: BeforeUnloadEvent) {
+      e.preventDefault();
+      e.returnValue = true;
+    }
+    window.addEventListener("beforeunload", warn);
+    return () => {
+      dirtyRef.current = false;
+      window.removeEventListener("beforeunload", warn);
+    };
+  }, [dirty, dirtyRef]);
 
   useEffect(() => {
     let current = true;
@@ -109,11 +213,15 @@ function Editor({ cam, canEdit }: { cam: Camera; canEdit: boolean }) {
       .then((items) => {
         if (current) {
           setZones(items);
+          setLoadFailed(false);
           setError("");
         }
       })
       .catch((e) => {
-        if (current) setError(errorMessage(e));
+        if (current) {
+          setLoadFailed(true);
+          setError(errorMessage(e));
+        }
       })
       .finally(() => {
         if (current) setLoading(false);
@@ -125,6 +233,12 @@ function Editor({ cam, canEdit }: { cam: Camera; canEdit: boolean }) {
 
   function patch(changes: Partial<Shape>) {
     if (editable && selected) setDraft({ ...selected, ...changes });
+  }
+  function choose(shape: Shape) {
+    if (busy || (shape.id && shape === selected)) return;
+    if (!canDiscard(dirty)) return;
+    setDraft(shape);
+    setError("");
   }
   function changePoint(index: number, x: number, y: number) {
     const next = vertices.slice();
@@ -149,6 +263,7 @@ function Editor({ cam, canEdit }: { cam: Camera; canEdit: boolean }) {
       setZones(updated);
       setDraft(updated.find((z) => z.id === selectedId));
       toast.success(message);
+      onSaved?.();
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -157,7 +272,7 @@ function Editor({ cam, canEdit }: { cam: Camera; canEdit: boolean }) {
   }
   function save(e: FormEvent) {
     e.preventDefault();
-    if (!selected || !editable) return;
+    if (!selected || !editable || (needsImage && !ready)) return;
     const {
       id: zoneId,
       zone_type,
@@ -195,26 +310,128 @@ function Editor({ cam, canEdit }: { cam: Camera; canEdit: boolean }) {
       return zones.filter((z) => z.id !== selected.id);
     }, "Зона удалена");
   }
-  function preset() {
+  async function showPreview() {
+    if (!editable || !ready) return;
+    setError("");
+    setBusy(true);
+    try {
+      const { presets } = await zonesApi.redbookPresets();
+      const shapes = presets.map((z, i) => {
+        const type = String(z.zone_type);
+        if (!types[type] || !Array.isArray(z.polygon) || z.polygon.length < 3)
+          throw new Error("Не удалось прочитать границы зон шаблона.");
+        return createShape(type, z.polygon, "preview-" + i);
+      });
+      if (!shapes.length) throw new Error("Шаблон не содержит зон.");
+      setPreview(shapes);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function applyPreview() {
+    if (!canEdit || !ready || !preview || busy || !canDiscard(dirty)) return;
     if (
       !window.confirm(
-        (zones.length ? "Заменить все зоны этой камеры" : "Добавить три зоны") +
-          " по Красной книге? Таймеры начнут работать сразу. Проверьте границы по снимку.",
+        (zones.length ? "Удалить все текущие зоны этой камеры и применить шаблон" : "Применить шаблон") +
+          "? Новые зоны будут активны сразу.",
       )
     )
       return;
-    void modify(async () => {
+    if (Math.abs(Date.now() - timestamp) >= maxAge)
+      return setError("Снимок устарел. Дождитесь нового кадра и ещё раз проверьте границы.");
+    setBusy(true);
+    try {
       await zonesApi.applyRedbookPresets(id, {
         frame_width: width,
         frame_height: height,
         replace_existing: zones.length > 0,
       });
-      return zonesApi.listForCamera(id);
-    }, "Шаблон применён. Проверьте границы зон.");
+      setPreview(undefined);
+      setDraft(undefined);
+      setZones([]);
+      setLoading(true);
+      setRevision((n) => n + 1);
+      toast.success("Шаблон применён");
+      onSaved?.();
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
   }
-  const visible = selected ? [...zones.filter((z) => z.id !== selected.id && z.is_active), selected] : zones;
+  // Match the server-side preset scale from the 1920 × 1080 reference frame.
+  const visible = preview
+    ? preview.map((z) => ({
+        ...z,
+        polygon: z.polygon.map(([x, y]) => [Math.floor((x * width) / 1920), Math.floor((y * height) / 1080)]),
+      }))
+    : selected
+      ? [...zones.filter((z) => z.id !== selected.id && z.is_active), selected]
+      : zones;
   return (
     <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_300px]">
+      {canEdit && !loading && !loadFailed && fresh && hasImage && !preview && (
+        <div className="col-span-full space-y-3">
+          <p className="muted">
+            Отметьте только то, что видно на этой камере. Вход и стойку можно настроить на разных камерах.
+          </p>
+          <div className="grid gap-2 md:grid-cols-3">
+            {guide.map(([type, hint]) => {
+              const matches = zones.filter((z) => z.zone_type === type);
+              const active = matches.find((z) => z.is_active && (type !== "reception" || z.staff_required));
+              const zone = active ?? matches.find((z) => z.is_active) ?? matches[0];
+              const current = selected?.zone_type === type && (!zone || zone.id === selected.id);
+              const action =
+                current && dirty
+                  ? "Черновик"
+                  : active
+                    ? "Настроено"
+                    : !zone
+                      ? "Нарисовать"
+                      : !zone.is_active
+                        ? "Включить зону"
+                        : "Включить контроль";
+              return (
+                <button
+                  type="button"
+                  key={type}
+                  className="flex flex-col gap-1 rounded-xl border p-3 text-left hover:bg-slate-50"
+                  style={{ borderColor: current ? types[type][1] : "#E0E6EF" }}
+                  disabled={!editable || !ready || (current && dirty)}
+                  onClick={() =>
+                    choose(
+                      active ??
+                        (zone
+                          ? {
+                              ...zone,
+                              is_active: true,
+                              staff_required: type === "reception" || zone.staff_required,
+                            }
+                          : createShape(type)),
+                    )
+                  }
+                >
+                  <span className="row w-full flex-wrap">
+                    <strong style={{ color: types[type][1] }}>{types[type][0]}</strong>
+                    <span
+                      className={
+                        "inline-flex items-center gap-1 text-xs font-medium " +
+                        (active ? "good" : "text-[var(--accent)]")
+                      }
+                    >
+                      {active ? <Check size={14} /> : !current && !zone ? <Plus size={14} /> : null}
+                      {action}
+                    </span>
+                  </span>
+                  <span className="muted">{hint}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
       <div className="min-w-0">
         <div
           ref={frame}
@@ -224,7 +441,7 @@ function Editor({ cam, canEdit }: { cam: Camera; canEdit: boolean }) {
           {!hasImage ? (
             <div className="absolute inset-0 flex flex-col gap-3 justify-center items-center text-center text-sm text-slate-500">
               <CameraOff size={28} />
-              {cam.last_frame_at ? "Загружаем снимок…" : "Нет снимка для разметки"}
+              {fresh ? "Ожидаем снимок для разметки" : "Нет свежего снимка"}
             </div>
           ) : (
             <>
@@ -234,7 +451,11 @@ function Editor({ cam, canEdit }: { cam: Camera; canEdit: boolean }) {
                 alt={cam.name}
                 className="absolute inset-0 w-full h-full"
                 draggable={false}
-                onLoad={(e) => setDimensions([e.currentTarget.naturalWidth, e.currentTarget.naturalHeight])}
+                onLoad={(e) => {
+                  setDimensions([e.currentTarget.naturalWidth, e.currentTarget.naturalHeight]);
+                  setLoadedStamp(stamp);
+                }}
+                onError={() => setLoadedStamp("")}
               />
               <svg
                 viewBox={`0 0 ${width} ${height}`}
@@ -251,7 +472,7 @@ function Editor({ cam, canEdit }: { cam: Camera; canEdit: boolean }) {
                       key={z.id}
                       points={z.polygon.map((p) => p.join(",")).join(" ")}
                       fill={tint}
-                      fillOpacity={z === selected ? 0.24 : 0.1}
+                      fillOpacity={preview || z === selected ? 0.24 : 0.1}
                       stroke={z === selected ? "#fff" : tint}
                       strokeWidth={z === selected ? 2.5 : 2}
                       strokeDasharray={z.is_active ? undefined : "6 6"}
@@ -261,6 +482,11 @@ function Editor({ cam, canEdit }: { cam: Camera; canEdit: boolean }) {
                   );
                 })}
               </svg>
+              {!fresh && (
+                <span className="absolute top-3 left-3 p-2 rounded-lg bg-slate-950/75 text-white text-xs">
+                  Архивный снимок
+                </span>
+              )}
               {drawing &&
                 vertices.map(([x, y], index) => (
                   <button
@@ -299,11 +525,13 @@ function Editor({ cam, canEdit }: { cam: Camera; canEdit: boolean }) {
         </div>
         <div className="row flex-wrap mt-3 text-xs">
           <span className="muted">
-            {hasImage ? width + " × " + height : cam.last_error || "Ожидаем кадр"}
-            {selected && " · Точек " + vertices.length}
+            {hasImage ? width + " × " + height : "Ожидаем кадр"}
+            {hasImage && Number.isFinite(timestamp) && " · " + new Date(timestamp).toLocaleString("ru")}
+            {!preview && selected && " · Точек " + vertices.length}
           </span>
           {drawing && (
             <div className="flex items-center flex-wrap gap-4">
+              {!selected?.id && <strong style={{ color }}>{selected.name}</strong>}
               <button
                 type="button"
                 className="link inline-flex gap-1 items-center"
@@ -323,51 +551,65 @@ function Editor({ cam, canEdit }: { cam: Camera; canEdit: boolean }) {
             </div>
           )}
         </div>
+        {(!fresh || !hasImage) && (
+          <div className="notice mt-4" role="status">
+            {cam.last_error && <p>{cam.last_error}</p>}
+            <p>
+              {canEdit
+                ? "Для разметки и применения шаблона нужен свежий кадр."
+                : "Свежий снимок недоступен."}
+            </p>
+            {fresh && !hasImage && (
+              <button type="button" className="mt-1" onClick={() => setRetry((n) => n + 1)}>
+                <RefreshCw size={14} /> Запросить снимок снова
+              </button>
+            )}
+          </div>
+        )}
         {drawing && (
           <p className="mt-4 muted text-sm">
-            Нажмите на кадр, чтобы добавить точку. Перетаскивайте точки, чтобы изменить границы.
+            Поставьте по контуру хотя бы три точки. Перетаскивайте их для уточнения границ. Учитывайте, где в
+            кадре находится центр фигуры человека.
           </p>
         )}
-        <div className="mt-5 flex flex-wrap gap-2">
-          {zones.map((z) => (
-            <button
-              key={z.id}
-              disabled={busy}
-              aria-pressed={z.id === selected?.id}
-              onClick={() => {
-                setDraft(z);
-                setError("");
-              }}
-              className="flex items-center gap-2 min-w-0 rounded-xl border py-2 px-3 text-sm text-left"
-              style={{
-                borderColor: z.id === selected?.id ? color : "#E0E6EF",
-                background: z.id === selected?.id ? color + "0D" : "white",
-              }}
-            >
-              <span
-                className="rounded-full w-2 h-2 flex-none"
-                style={{ backgroundColor: z.is_active ? types[z.zone_type]?.[1] : "#A1ABBC" }}
-              />
-              <span className="truncate">
-                {z.name}
-                {!z.is_active && " · Выкл."}
-              </span>
-            </button>
-          ))}
-        </div>
-        {canEdit && (
+        {!preview && (
+          <div className="mt-5 flex flex-wrap gap-2">
+            {zones.map((z) => (
+              <button
+                key={z.id}
+                disabled={busy}
+                aria-pressed={z.id === selected?.id}
+                onClick={() => choose(z)}
+                className="flex items-center gap-2 min-w-0 rounded-xl border py-2 px-3 text-sm text-left"
+                style={{
+                  borderColor: z.id === selected?.id ? color : "#E0E6EF",
+                  background: z.id === selected?.id ? color + "0D" : "white",
+                }}
+              >
+                <span
+                  className="rounded-full w-2 h-2 flex-none"
+                  style={{ backgroundColor: z.is_active ? types[z.zone_type]?.[1] : "#A1ABBC" }}
+                />
+                <span className="truncate">
+                  {z.name}
+                  {!z.is_active && " · Выкл."}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
+        {canEdit && !preview && (
           <div className="flex items-center gap-3 flex-wrap mt-5">
             <button
               className="outlineBtn"
-              disabled={!editable || !hasImage}
+              disabled={!editable || !ready}
               onClick={() => {
                 const has = (type: string) => zones.some((z) => z.zone_type === type);
                 const type =
                   has("reception") && !has("staff_desk")
                     ? "staff_desk"
                     : ["reception", "entrance", "waiting", "custom"].find((key) => !has(key)) || "custom";
-                setDraft(createShape(type));
-                setError("");
+                choose(createShape(type));
               }}
             >
               <Plus size={16} />
@@ -375,8 +617,8 @@ function Editor({ cam, canEdit }: { cam: Camera; canEdit: boolean }) {
             </button>
             <button
               className="link inline-flex gap-2 items-center"
-              disabled={!editable || !hasImage}
-              onClick={preset}
+              disabled={!editable || !ready}
+              onClick={showPreview}
             >
               <BookOpen size={16} />
               Шаблон Красной книги
@@ -388,20 +630,56 @@ function Editor({ cam, canEdit }: { cam: Camera; canEdit: boolean }) {
         {error && (
           <div role="alert" className="err text-sm mb-3">
             {error}{" "}
-            <button className="link" onClick={() => setRevision((v) => v + 1)}>
-              Обновить
-            </button>
+            {loadFailed && (
+              <button
+                className="link"
+                onClick={() => {
+                  setLoading(true);
+                  setRevision((v) => v + 1);
+                }}
+              >
+                Обновить
+              </button>
+            )}
           </div>
         )}
         {loading ? (
           <p className="muted">Загружаем зоны…</p>
+        ) : loadFailed ? null : preview ? (
+          <div className="form">
+            <h3>Предпросмотр шаблона</h3>
+            {preview.map((z) => (
+              <div key={z.id} className="flex gap-2 items-center">
+                <span className="rounded-full w-3 h-3" style={{ backgroundColor: types[z.zone_type][1] }} />
+                <strong>{z.name}</strong>
+              </div>
+            ))}
+            {fresh && hasImage && (
+              <p className="muted">
+                Сверьте границы с кадром. Если они не совпадают, нарисуйте зоны вручную. Рабочее место за
+                стойкой настраивается отдельно.
+              </p>
+            )}
+            {zones.length > 0 && (
+              <p className="err">Шаблон заменит все зоны этой камеры, включая отключённые.</p>
+            )}
+            <button className="cta" disabled={busy || !ready} onClick={applyPreview}>
+              Применить шаблон
+            </button>
+            <button className="link" disabled={busy} onClick={() => setPreview(undefined)}>
+              Вернуться без изменений
+            </button>
+          </div>
         ) : !selected ? (
           <div className="flex flex-col gap-3 mt-4">
             <ScanLine size={28} color="#236BE8" />
             <strong>Зоны ещё не настроены</strong>
-            <p className="muted text-sm">
-              Для ресепшена отметьте общую зону и отдельно выделите рабочее место администратора за стойкой.
-            </p>
+            {canEdit && fresh && hasImage && (
+              <p className="muted text-sm">
+                Выберите тип зоны над снимком или нажмите «Добавить зону». Границы появятся в кабинете после
+                сохранения.
+              </p>
+            )}
           </div>
         ) : (
           <form onSubmit={save}>
@@ -419,6 +697,11 @@ function Editor({ cam, canEdit }: { cam: Camera; canEdit: boolean }) {
                   </button>
                 )}
               </div>
+              {dirty && (
+                <small className="text-amber-700" role="status">
+                  Черновик · изменения ещё не сохранены
+                </small>
+              )}
               <label>
                 Название
                 <input
@@ -461,8 +744,8 @@ function Editor({ cam, canEdit }: { cam: Camera; canEdit: boolean }) {
               )}
               {selected.zone_type === "staff_desk" ? (
                 <p className="muted text-sm">
-                  Обведите только рабочее место за стойкой. Человека в этой зоне система считает сотрудником,
-                  если лицо не распознано.
+                  Если лицо не распознано, система считает человека за стойкой сотрудником. Гостевой проход
+                  должен оставаться за пределами этой зоны.
                 </p>
               ) : (
                 <>
@@ -507,11 +790,15 @@ function Editor({ cam, canEdit }: { cam: Camera; canEdit: boolean }) {
               )}
               {canEdit && (
                 <>
-                  <button className="cta" type="submit" disabled={!editable || vertices.length < 3}>
+                  <button
+                    className="cta"
+                    type="submit"
+                    disabled={!editable || vertices.length < 3 || (needsImage && !ready)}
+                  >
                     <Check size={17} />
                     {selected.id ? "Сохранить" : "Создать зону"}
                   </button>
-                  {draft && (
+                  {dirty && (
                     <button
                       type="button"
                       className="link"
@@ -520,7 +807,7 @@ function Editor({ cam, canEdit }: { cam: Camera; canEdit: boolean }) {
                         setError("");
                       }}
                     >
-                      Отменить
+                      Сбросить черновик
                     </button>
                   )}
                 </>

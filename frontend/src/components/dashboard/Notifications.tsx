@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import {
   ArrowUpRight,
   CircleCheck,
+  Clock3,
   Copy,
   ExternalLink,
   Radio,
@@ -37,8 +38,9 @@ type Connection = {
   bot_username: string | null;
   mode: "polling" | "webhook" | "disabled";
   targets: Target[];
+  connected_target_id: number | null;
 };
-type Invite = { url: string; group_url: string; expires_at: string };
+type Invite = { invite_id: string; url: string; group_url: string; expires_at: string };
 type Delivery = {
   id: number;
   target_id: number | null;
@@ -51,6 +53,7 @@ type Delivery = {
 };
 const kinds: Record<string, string> = {
   check: "Проверка связи",
+  test: "Проверка доставки",
   incident: "Замечание",
   manager: "Управляющему",
   owner: "Владельцу",
@@ -60,20 +63,132 @@ const kinds: Record<string, string> = {
   ranking: "Рейтинг сети",
 };
 const states: Record<string, string> = {
-  sent: "Отправлено",
+  sent: "Принято Telegram",
   pending: "В очереди",
   cancelled: "Отменено",
   failed: "Ошибка",
 };
 
+function useSecondsLeft(deadline: number) {
+  const [now, setNow] = useState(() => Date.now());
+  const remaining = Math.max(0, Math.ceil((deadline - now) / 1000));
+  const running = remaining > 0;
+  useEffect(() => {
+    if (!running) return;
+    const update = () => setNow(Date.now());
+    const timer = setInterval(update, 1000);
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", update);
+    };
+  }, [running, deadline]);
+  return remaining;
+}
+
+function deliveryLabel(row: Delivery) {
+  if (row.status === "failed" && row.last_error === "Telegram 403") {
+    return "Ошибка · проверьте доступ бота к чату";
+  }
+  if (row.status === "pending" && row.attempts) {
+    return "В очереди · повторная попытка";
+  }
+  return states[row.status] || row.status;
+}
+
+function Recipient({
+  target,
+  salon,
+  lastCheck,
+  disabled,
+  busy,
+  connected,
+  check,
+  remove,
+}: {
+  target: Target;
+  salon: string;
+  lastCheck?: Delivery;
+  disabled: boolean;
+  busy: boolean;
+  connected: boolean;
+  check: () => void;
+  remove: () => void;
+}) {
+  const waiting = lastCheck?.status === "pending";
+  const remaining = useSecondsLeft(
+    lastCheck ? Date.parse(lastCheck.created_at) + (waiting ? 300000 : 60000) : 0,
+  );
+  return (
+    <li className="flex flex-col gap-3 py-4 text-sm lg:flex-row lg:items-center lg:justify-between">
+      <div className="min-w-0 break-words">
+        <div className="flex flex-wrap items-center gap-2">
+          <strong>{target.label}</strong> · {roles[target.role][0]}
+          {connected && (
+            <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
+              <CircleCheck size={14} />
+              Подключено
+            </span>
+          )}
+        </div>
+        <div className="muted text-xs">
+          {salon} · {target.chat_id}
+        </div>
+        {lastCheck && (
+          <p
+            role="status"
+            className={
+              "mt-1 text-xs " +
+              (lastCheck.status === "failed"
+                ? "text-rose-700"
+                : lastCheck.status === "sent"
+                  ? "text-emerald-700"
+                  : "text-blue-700")
+            }
+          >
+            Проверка · {deliveryLabel(lastCheck)} ·{" "}
+            {new Date(lastCheck.created_at).toLocaleString("ru", {
+              day: "numeric",
+              month: "short",
+              hour: "2-digit",
+              minute: "2-digit",
+            })}
+          </p>
+        )}
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          className="outlineBtn grow sm:grow-0"
+          disabled={busy || disabled || remaining > 0}
+          onClick={check}
+          aria-label={"Проверить доставку в чат " + target.label}
+        >
+          <Send size={15} />
+          {remaining > 0
+            ? waiting
+              ? "В очереди"
+              : "Повтор через " + remaining + " с"
+            : "Проверить доставку"}
+        </button>
+        <button
+          className="outlineBtn shrink-0"
+          disabled={busy}
+          aria-label={"Отключить " + target.label}
+          onClick={remove}
+        >
+          <Trash2 size={16} />
+          <span className="hidden sm:inline">Отключить</span>
+        </button>
+      </div>
+    </li>
+  );
+}
+
 function InviteLinks({ invite, personal, close }: { invite: Invite; personal: boolean; close: () => void }) {
   const [group, setGroup] = useState(false);
-  const [expired, setExpired] = useState(false);
+  const remaining = useSecondsLeft(Date.parse(invite.expires_at));
+  const expired = remaining === 0;
   const url = group ? invite.group_url : invite.url;
-  useEffect(() => {
-    const timer = setTimeout(() => setExpired(true), Math.max(0, Date.parse(invite.expires_at) - Date.now()));
-    return () => clearTimeout(timer);
-  }, [invite]);
   async function copy() {
     try {
       await navigator.clipboard.writeText(url);
@@ -85,9 +200,9 @@ function InviteLinks({ invite, personal, close }: { invite: Invite; personal: bo
   return (
     <div className="space-y-3 rounded-xl border border-blue-200 bg-blue-50/60 p-4 text-sm">
       <div className="row flex-wrap">
-        <strong>{expired ? "Срок действия истёк" : "Одноразовое приглашение"}</strong>
+        <strong>{expired ? "Срок ссылки истёк" : "Ждём подключения"}</strong>
         <button className="link" onClick={close}>
-          Закрыть
+          {expired ? "Вернуться к настройке" : "Скрыть"}
         </button>
       </div>
       {!expired && (
@@ -114,12 +229,19 @@ function InviteLinks({ invite, personal, close }: { invite: Invite; personal: bo
                 ? "Добавлять бота и нажимать кнопки могут администраторы группы. Дайте боту права администратора для проверки ролей. Все участники увидят снимки."
                 : "Откройте ссылку и нажмите «Запустить» или передайте её получателю."}
           </p>
+          <div className="flex items-center gap-2 text-sm text-blue-800">
+            <Clock3 size={16} className="shrink-0" />
+            <span>
+              Одно подключение · осталось{" "}
+              <strong className="tabular-nums">
+                {Math.floor(remaining / 60)}:{String(remaining % 60).padStart(2, "0")}
+              </strong>
+            </span>
+          </div>
           <p className="muted">
-            Первое подключение использует приглашение. Действует до{" "}
-            {new Date(invite.expires_at).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" })} по
-            вашему времени.
+            Когда бот подтвердит подключение, список получателей обновится автоматически.
           </p>
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
             <a className="cta" href={url} target="_blank" rel="noopener noreferrer">
               Открыть Telegram <ExternalLink size={16} />
             </a>
@@ -143,6 +265,11 @@ function Journal({ logs, targets }: { logs: Delivery[]; targets: Target[] }) {
         <h2>Журнал доставки</h2>
         <span className="muted text-xs">Время вашего устройства</span>
       </div>
+      {!!logs.length && (
+        <p className="muted mb-2">
+          Статус «Принято Telegram» подтверждает отправку. Прочтение сообщения не отслеживается.
+        </p>
+      )}
       {!logs.length && (
         <p className="muted text-sm">
           Здесь появятся результаты отправки замечаний, сводок и технических сообщений.
@@ -168,7 +295,7 @@ function Journal({ logs, targets }: { logs: Delivery[]; targets: Target[] }) {
                 {log.target_id ? labels.get(log.target_id) || "Сетевой чат" : "Получатель отключён"}
               </div>
             </div>
-            <div className="text-right">
+            <div className="w-full text-left sm:w-auto sm:max-w-56 sm:text-right">
               <div
                 className={
                   log.status === "failed"
@@ -178,7 +305,7 @@ function Journal({ logs, targets }: { logs: Delivery[]; targets: Target[] }) {
                       : "text-slate-600"
                 }
               >
-                {states[log.status] || log.status}
+                {deliveryLabel(log)}
               </div>
               <div className="muted text-xs">
                 {log.last_error && log.last_error + " · "}Попыток {log.attempts}
@@ -212,6 +339,8 @@ function TelegramSettings({ scope, superuser, salons, choose }: Props) {
   const [role, setRole] = useState<Role>(assigned || "admin");
   const [invite, setInvite] = useState<Invite>();
   const [busy, setBusy] = useState(false);
+  const [linked, setLinked] = useState<number>();
+  const checking = logs.some((log) => log.kind === "test" && log.status === "pending");
   const salonId = new URLSearchParams(scope).get("tenant_id");
   const salon = salons.find((x) => x.id === salonId);
   const suffix = scope ? "?" + scope : "";
@@ -228,14 +357,21 @@ function TelegramSettings({ scope, superuser, salons, choose }: Props) {
       if (loading || document.hidden) return;
       loading = true;
       try {
+        const targetQuery = new URLSearchParams(scope);
+        if (invite?.invite_id) targetQuery.set("invite_id", invite.invite_id);
         const [next, result] = await Promise.all([
-          req<Connection>("/notifications/targets" + suffix),
+          req<Connection>("/notifications/targets?" + targetQuery.toString()),
           req<{ logs: Delivery[] }>("/notifications/logs" + suffix),
         ]);
         if (mounted) {
           setConnection(next);
           setLogs(result.logs);
           setError("");
+          if (invite && next.connected_target_id) {
+            setLinked(next.connected_target_id);
+            setInvite(undefined);
+            toast.success("Чат подключён. Можно проверить доставку.");
+          }
         }
       } catch (e) {
         if (mounted) setError(errorMessage(e));
@@ -244,14 +380,26 @@ function TelegramSettings({ scope, superuser, salons, choose }: Props) {
       }
     }
     void load();
-    const timer = setInterval(load, invite ? 5000 : 30000);
+    const timer = setInterval(load, checking || invite ? 3000 : 30000);
+    const expiry =
+      invite &&
+      setTimeout(
+        () => {
+          setInvite(undefined);
+          toast("Срок приглашения истёк. Создайте новое, если чат ещё не подключён.");
+        },
+        Math.max(0, Date.parse(invite.expires_at) - Date.now()) + 3000,
+      );
     document.addEventListener("visibilitychange", load);
+    window.addEventListener("focus", load);
     return () => {
       mounted = false;
       clearInterval(timer);
+      clearTimeout(expiry);
       document.removeEventListener("visibilitychange", load);
+      window.removeEventListener("focus", load);
     };
-  }, [suffix, rev, invite]);
+  }, [scope, suffix, rev, invite, checking]);
 
   async function create() {
     if (!canInvite || busy) return;
@@ -264,9 +412,16 @@ function TelegramSettings({ scope, superuser, salons, choose }: Props) {
         body: JSON.stringify({ network, role }),
       });
       const url = new URL(data.url);
-      if (url.origin !== "https://t.me" || !url.searchParams.has("start")) {
+      const group = new URL(data.group_url);
+      if (
+        url.origin !== "https://t.me" ||
+        !url.searchParams.has("start") ||
+        group.origin !== "https://t.me" ||
+        !group.searchParams.has("startgroup")
+      ) {
         throw new Error("Ссылка Telegram недоступна");
       }
+      setLinked(undefined);
       setInvite(data);
       if (assigned) location.assign(url.href);
     } catch (e) {
@@ -275,6 +430,23 @@ function TelegramSettings({ scope, superuser, salons, choose }: Props) {
       setBusy(false);
     }
   }
+  async function checkDelivery(target: Target) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const job = await req<Delivery>("/notifications/targets/" + target.id + "/test" + suffix, {
+        method: "POST",
+      });
+      setLogs((current) => [job, ...current.filter((row) => row.id !== job.id)].slice(0, 100));
+      toast("Проверка в очереди · " + target.label);
+    } catch (e) {
+      toast.error(errorMessage(e));
+    } finally {
+      refresh((x) => x + 1);
+      setBusy(false);
+    }
+  }
+
   async function disconnect(target: Target) {
     if (
       busy ||
@@ -457,28 +629,29 @@ function TelegramSettings({ scope, superuser, salons, choose }: Props) {
                 После запуска бота по приглашению здесь появится подключённый чат.
               </p>
             )}
+            {!!connection.targets.length && (
+              <p className="muted">
+                «Проверить доставку» отправит одно текстовое сообщение в выбранный чат. Фото и данные гостей
+                не передаются.
+              </p>
+            )}
             <ul className="divide-y divide-slate-100">
               {connection.targets.map((target) => (
-                <li key={target.id} className="row py-3 text-sm">
-                  <div className="min-w-0 break-words">
-                    <strong>{target.label}</strong> · {roles[target.role][0]}
-                    <div className="muted text-xs">
-                      {target.tenant_id
-                        ? salons.find((s) => s.id === target.tenant_id)?.name || "Ваш салон"
-                        : "Вся сеть"}{" "}
-                      · {target.chat_id}
-                    </div>
-                  </div>
-                  <button
-                    className="outlineBtn shrink-0"
-                    disabled={busy}
-                    aria-label={"Отключить " + target.label}
-                    onClick={() => disconnect(target)}
-                  >
-                    <Trash2 size={16} />
-                    <span className="hidden sm:inline">Отключить</span>
-                  </button>
-                </li>
+                <Recipient
+                  key={target.id}
+                  target={target}
+                  salon={
+                    target.tenant_id
+                      ? salons.find((s) => s.id === target.tenant_id)?.name || "Ваш салон"
+                      : "Вся сеть"
+                  }
+                  lastCheck={logs.find((row) => row.kind === "test" && row.target_id === target.id)}
+                  connected={linked === target.id}
+                  busy={busy}
+                  disabled={!connection.bot_username || !!error}
+                  check={() => checkDelivery(target)}
+                  remove={() => disconnect(target)}
+                />
               ))}
             </ul>
           </section>

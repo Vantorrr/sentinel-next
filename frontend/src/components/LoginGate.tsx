@@ -64,8 +64,18 @@ export default function LoginGate({ children }: { children: ReactNode }) {
       const user = key
         ? await authApi.loginWithApiKey(String(fd.get("key")).trim())
         : await authApi.loginWithEmail(String(fd.get("email")).trim(), String(fd.get("password")));
-      if (new URLSearchParams(location.search).has("key")) history.replaceState(null, "", "/");
-      if (user.telegram_role && !new URLSearchParams(location.search).has("incident")) showWelcome(user);
+      const params = new URLSearchParams(location.search);
+      if (params.has("key"))
+        history.replaceState(null, "", user.role === "superadmin" && params.has("admin") ? "/?admin" : "/");
+      if (user.telegram_role && !new URLSearchParams(location.search).has("incident")) {
+        const connection = await req<{ targets: { tenant_id: string; role: string }[] }>(
+          "/notifications/targets",
+        ).catch(() => undefined);
+        const connected = connection?.targets.some(
+          (t) => t.tenant_id === user.tenant_id && t.role === user.telegram_role,
+        );
+        if (!connected) showWelcome(user);
+      }
       setMode("user");
     } catch (e) {
       setError(
@@ -100,7 +110,7 @@ export default function LoginGate({ children }: { children: ReactNode }) {
           </div>
           {key ? (
             <label>
-              Личный ключ или ключ салона
+              Ключ доступа
               <input
                 type="password"
                 name="key"

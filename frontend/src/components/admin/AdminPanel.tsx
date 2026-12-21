@@ -1,141 +1,240 @@
 "use client";
 
-import { useState, useEffect, useCallback, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
+import {
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  ChevronDown,
+  Cloud,
+  Copy,
+  Key,
+  PlayCircle,
+  Plus,
+  Search,
+  Send,
+  Settings2,
+  Trash2,
+  X,
+} from "lucide-react";
 import {
   adminApi,
   hikconnectApi,
-  type TenantSummary,
-  type TenantDetail,
-  type TelegramRole,
+  type Camera,
   type GlobalStats,
+  type TenantDetail,
+  type TenantSummary,
 } from "@/lib/api";
-import { AlertTriangle, ChevronDown, Cloud, Copy, Key, Plus, Send, Trash2, X } from "lucide-react";
-import * as Dialog from "@radix-ui/react-dialog";
+import { PersonalKey, roleLabels, usePersonalKeyGuard } from "./PersonalKey";
+import { readiness } from "./SalonSetup";
 
 type OpenSalon = (id: string, tab: "cameras" | "notifications" | "schedule" | "zones" | "overview") => void;
 
-export function AdminPanel({ openSalon }: { openSalon: OpenSalon }) {
+type DirectoryProps = {
+  openSalon: OpenSalon;
+  start: (id: string) => void;
+  cameras: Camera[];
+  tenants: TenantSummary[];
+  refresh: () => void;
+  ready: boolean;
+};
+export function AdminPanel({ openSalon, start, cameras, tenants, refresh, ready }: DirectoryProps) {
   const [query, search] = useState("");
-  const [stats, setStats] = useState<GlobalStats | null>(null);
-  const [tenants, setTenants] = useState<TenantSummary[]>([]);
   const [selected, setSelected] = useState<TenantDetail | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [error, setError] = useState("");
-  const [loading, setLoading] = useState(true);
-
-  const reload = useCallback(async () => {
-    setLoading(true);
+  const [filter, selectFilter] = useState("all");
+  const request = useRef(0);
+  async function detail(id: string) {
+    const current = ++request.current;
+    setError("");
     try {
-      const [s, t] = await Promise.all([adminApi.stats(), adminApi.listTenants()]);
-      setStats(s);
-      setTenants(t);
-      setError("");
+      const item = await adminApi.getTenant(id);
+      if (current === request.current) setSelected(item);
     } catch {
-      setError("Ошибка загрузки данных");
-    } finally {
-      setLoading(false);
+      if (current === request.current) setError("Не удалось открыть карточку. Повторите попытку.");
     }
-  }, []);
-
-  useEffect(() => {
-    queueMicrotask(reload);
-  }, [reload]);
-
+  }
+  const rows = tenants.map((t) => ({ t, info: readiness(t, cameras) }));
+  const filters = [
+    { id: "all", label: "Все", test: () => true },
+    {
+      id: "setup",
+      label: "В настройке",
+      test: ({ t, info }: (typeof rows)[number]) =>
+        t.is_active && t.slug !== "legacy" && (!info.count || info.steps.slice(1, 5).some((s) => !s.done)),
+    },
+    { id: "fault", label: "Без связи", test: ({ info }: (typeof rows)[number]) => info.noSignal },
+    {
+      id: "notifications",
+      label: "Доставка не проверена",
+      test: ({ t, info }: (typeof rows)[number]) =>
+        t.is_active && t.slug !== "legacy" && (!info.shift || info.verified < info.shift),
+    },
+    { id: "ready", label: "В работе", test: ({ info }: (typeof rows)[number]) => info.ready },
+  ];
+  const searchText = query.trim().toLowerCase();
+  const visible = rows
+    .filter(filters.find((x) => x.id === filter)!.test)
+    .filter(({ t }) => (t.name + " " + t.slug).toLowerCase().includes(searchText));
   return (
-    <div className="space-y-5">
-      <div className="flex items-center justify-between flex-wrap gap-3">
-        <h2 className="text-xl font-bold">Управление платформой</h2>
-        <button
-          onClick={() => setShowCreate(true)}
-          className="flex items-center gap-1.5 rounded-xl px-4 py-2 text-sm font-medium transition-all"
-          style={{ background: "var(--accent)", color: "#ffffff" }}
-        >
-          <Plus size={14} />
+    <div className="space-y-4">
+      <div className="row flex-wrap gap-3">
+        <h2 className="text-xl font-bold">Подключение салонов</h2>
+        <button className="cta" onClick={() => setShowCreate(true)}>
+          <Plus size={17} />
           Новый салон
         </button>
       </div>
-
       {error && (
-        <div
-          className="flex items-center gap-2 px-4 py-3 rounded-xl text-sm"
-          style={{
-            background: "rgba(255,59,92,0.08)",
-            border: "1px solid rgba(255,59,92,0.2)",
-            color: "var(--red)",
-          }}
-        >
-          <AlertTriangle size={14} />
+        <div role="alert" className="notice err">
           {error}
         </div>
       )}
-
-      {/* Stats */}
-      {loading && !stats && (
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-          {[...Array(5)].map((_, i) => (
-            <div key={i} className="skeleton h-20" />
-          ))}
-        </div>
-      )}
-      {stats && <StatsCards stats={stats} />}
-
-      {/* Setup guide */}
-      <SetupGuide />
-
-      {/* Tenant list */}
-      {loading && tenants.length === 0 && (
-        <div className="space-y-2">
-          {[...Array(3)].map((_, i) => (
-            <div key={i} className="skeleton h-16" />
-          ))}
-        </div>
-      )}
-      <div className="space-y-2">
-        <input
-          aria-label="Поиск салона"
-          className="glass-input w-full px-4 py-3"
-          placeholder="Поиск по названию салона"
-          value={query}
-          onChange={(e) => search(e.target.value)}
-        />
-        {tenants
-          .filter((t) => t.name.toLowerCase().includes(query.toLowerCase()))
-          .map((t) => (
-            <TenantRow
-              key={t.id}
-              tenant={t}
-              onSelect={async () => {
-                const detail = await adminApi.getTenant(t.id);
-                setSelected(detail);
-              }}
+      <section className="directory">
+        <div className="p-4 space-y-3">
+          <label className="directorySearch">
+            <Search size={18} />
+            <input
+              aria-label="Поиск салона"
+              placeholder="Найти салон по названию или коду"
+              value={query}
+              onChange={(e) => search(e.target.value)}
             />
-          ))}
-      </div>
-
-      {/* Selected tenant detail */}
+          </label>
+          <div className="directoryFilters">
+            {filters.map((f) => (
+              <button key={f.id} aria-pressed={filter === f.id} onClick={() => selectFilter(f.id)}>
+                {f.label} <b>{ready ? rows.filter(f.test).length : "—"}</b>
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="branchRow branchLegend">
+          <span>Салон</span>
+          <span>Камеры в сети</span>
+          <span>Проверки</span>
+          <span>Чаты смены</span>
+          <span>Доступы</span>
+        </div>
+        {!ready ? (
+          <p className="p-6 muted">Загружаем состояние салонов…</p>
+        ) : visible.length === 0 ? (
+          <p className="p-6 muted">Нет подходящих салонов.</p>
+        ) : (
+          visible.map(({ t, info }) => (
+            <div className="branchRow" key={t.id}>
+              <button onClick={() => detail(t.id)} className="branchName">
+                <strong>{t.name}</strong>
+                <small>
+                  {t.slug} · {t.timezone}
+                </small>
+              </button>
+              <div>
+                <b className={info.noSignal ? "err" : ""}>
+                  {info.online} из {info.count}
+                </b>
+                <small>{info.noSignal ? "Есть сбой" : "Камеры"}</small>
+              </div>
+              <div>
+                <b className={info.ready ? "good" : ""}>{info.status}</b>
+                <small>{info.steps.filter((x) => x.done).length} из 6 шагов</small>
+              </div>
+              <div>
+                <b>{info.shift ? info.verified + " из " + info.shift : "Нет чата"}</b>
+                <small>{info.shift ? "Доставка" : "Смена"}</small>
+              </div>
+              <div>
+                <b>{t.owner_keys ? "Ключ выдан" : "Нет ключа"}</b>
+                <small>Владелец</small>
+              </div>
+              <div className="branchLinks">
+                <button
+                  className="square"
+                  title="Открыть доступы"
+                  aria-label={"Доступы · " + t.name}
+                  onClick={() => detail(t.id)}
+                >
+                  <Settings2 size={16} />
+                </button>
+                {t.slug !== "legacy" && t.is_active && (
+                  <button className="outlineBtn" onClick={() => start(t.id)}>
+                    {info.ready ? <CheckCircle2 size={15} /> : <PlayCircle size={15} />}Настроить
+                  </button>
+                )}
+              </div>
+            </div>
+          ))
+        )}
+      </section>
+      <NetworkStats />
+      <SetupGuide />
       {selected && (
         <TenantDetailDialog
           tenant={selected}
           onClose={() => setSelected(null)}
           openSalon={openSalon}
-          onRefresh={async () => {
-            await reload();
-            setSelected((cur) => (cur?.id === selected.id ? null : cur));
+          onRefresh={() => {
+            refresh();
+            setSelected(null);
           }}
         />
       )}
-
-      {/* Create dialog */}
       {showCreate && (
         <CreateTenantDialog
           onClose={() => setShowCreate(false)}
-          onCreated={() => {
+          onCreated={(id) => {
             setShowCreate(false);
-            reload();
+            start(id);
           }}
         />
       )}
     </div>
+  );
+}
+
+function NetworkStats() {
+  const [stats, setStats] = useState<GlobalStats | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
+  async function load() {
+    if (loading) return;
+    setLoading(true);
+    setFailed(false);
+    try {
+      setStats(await adminApi.stats());
+    } catch {
+      setFailed(true);
+    } finally {
+      setLoading(false);
+    }
+  }
+  return (
+    <details
+      className="glass-card p-4"
+      onToggle={(event) => {
+        if (event.currentTarget.open) void load();
+      }}
+    >
+      <summary className="text-sm font-medium">Статистика сети</summary>
+      <div className="mt-3">
+        {failed ? (
+          <div className="row text-sm err" role="alert">
+            Не удалось загрузить статистику.
+            <button type="button" className="link" onClick={load}>
+              Повторить
+            </button>
+          </div>
+        ) : loading || !stats ? (
+          <p role="status" className="text-sm muted">
+            Загружаем статистику…
+          </p>
+        ) : (
+          <StatsCards stats={stats} />
+        )}
+      </div>
+    </details>
   );
 }
 
@@ -169,42 +268,177 @@ function StatsCards({ stats }: { stats: GlobalStats }) {
   );
 }
 
-function TenantRow({ tenant, onSelect }: { tenant: TenantSummary; onSelect: () => void }) {
-  const planColor: Record<string, string> = {
-    free: "#888",
-    pro: "#00d4ff",
-    enterprise: "#c084fc",
-  };
-
+function CreateTenantDialog({
+  onClose,
+  onCreated,
+}: {
+  onClose: () => void;
+  onCreated: (id: string) => void;
+}) {
+  const [name, setName] = useState(""),
+    [slug, setSlug] = useState<string>(),
+    [tz, setTz] = useState("Europe/Moscow");
+  const [opening, openAt] = useState("10:00"),
+    [closing, closeAt] = useState("22:00");
+  const [closed, pause] = useState(true),
+    [loading, setLoading] = useState(false),
+    [error, setError] = useState("");
+  const code =
+    slug ??
+    name
+      .toLowerCase()
+      .trim()
+      .replace(/[^a-zа-яё0-9]+/gi, "-")
+      .slice(0, 64)
+      .replace(/-+$/, "");
+  async function save(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const fd = new FormData(e.currentTarget);
+    if (loading) return;
+    const end = closing === "00:00" ? "24:00" : closing;
+    if (!code.trim()) return setError("Укажите код салона в дополнительных настройках.");
+    if (!opening || !closing || end <= opening)
+      return setError("Проверьте начало и конец смены. Ночную смену можно разделить по дням в расписании.");
+    try {
+      new Intl.DateTimeFormat("ru", { timeZone: tz });
+    } catch {
+      return setError("Укажите часовой пояс из списка.");
+    }
+    setLoading(true);
+    setError("");
+    try {
+      const hours = {
+        timezone: tz,
+        closed,
+        schedule: Object.fromEntries(Array.from({ length: 7 }, (_, i) => [String(i), [[opening, end]]])),
+      };
+      const created = await adminApi.createTenant({
+        name: name.trim(),
+        slug: code,
+        plan: String(fd.get("plan")),
+        max_cameras: Number(fd.get("max")),
+        contact_email: String(fd.get("email") || "") || undefined,
+        hours,
+      });
+      onCreated(created.id);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Не удалось создать салон");
+      setLoading(false);
+    }
+  }
   return (
-    <button
-      onClick={onSelect}
-      className="w-full flex items-center gap-3 lg:gap-4 glass-card p-3 lg:p-4 text-left hover:border-[var(--accent)] transition-all"
+    <Dialog.Root
+      open
+      onOpenChange={(v) => {
+        if (!v && !loading) onClose();
+      }}
     >
-      <div className="flex-1 min-w-0">
-        <div className="font-medium text-sm truncate">{tenant.name}</div>
-        <div className="text-xs" style={{ color: "var(--text-muted)" }}>
-          {tenant.slug}
-        </div>
-      </div>
-      <span
-        className="hidden sm:inline-block rounded-full px-2 py-0.5 text-xs font-mono uppercase"
-        style={{
-          color: planColor[tenant.plan] || "#888",
-          border: `1px solid ${planColor[tenant.plan] || "#888"}40`,
-        }}
-      >
-        {tenant.plan}
-      </span>
-      <div className="text-right text-[11px]" style={{ color: "var(--text-muted)" }}>
-        <div>Пользователи · {tenant.users_count}</div>
-        <div>Агенты · {tenant.agents_count}</div>
-      </div>
-      <div
-        className="w-2 h-2 rounded-full shrink-0"
-        style={{ background: tenant.is_active ? "var(--green)" : "var(--red)" }}
-      />
-    </button>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-50 modal-backdrop" />
+        <Dialog.Content className="fixed z-50 top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[95vw] max-w-lg max-h-[92dvh] overflow-y-auto glass-card p-5 shadow-2xl">
+          <form onSubmit={save} className="form">
+            <Dialog.Title className="font-bold text-xl">Новый салон</Dialog.Title>
+            <Dialog.Description className="muted text-sm">
+              У каждого салона свои камеры, правила и получатели уведомлений.
+            </Dialog.Description>
+            <label>
+              Название салона
+              <input
+                autoFocus
+                required
+                maxLength={255}
+                placeholder="Например, Вай Тай Тверская"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+              />
+            </label>
+            <label>
+              Часовой пояс
+              <input required list="new-point-tz" value={tz} onChange={(e) => setTz(e.target.value)} />
+            </label>
+            <datalist id="new-point-tz">
+              {[
+                "Europe/Kaliningrad",
+                "Europe/Moscow",
+                "Europe/Samara",
+                "Asia/Yekaterinburg",
+                "Asia/Omsk",
+                "Asia/Novosibirsk",
+                "Asia/Krasnoyarsk",
+                "Asia/Irkutsk",
+                "Asia/Yakutsk",
+                "Asia/Vladivostok",
+                "Asia/Magadan",
+                "Asia/Kamchatka",
+              ].map((x) => (
+                <option key={x} value={x} />
+              ))}
+            </datalist>
+            <div className="grid grid-cols-2 gap-3">
+              <label>
+                Открытие
+                <input required type="time" value={opening} onChange={(e) => openAt(e.target.value)} />
+              </label>
+              <label>
+                Закрытие
+                <input required type="time" value={closing} onChange={(e) => closeAt(e.target.value)} />
+              </label>
+            </div>
+            <small className="muted">
+              Ежедневно по местному времени. Выходные и перерывы можно добавить в расписании.
+            </small>
+            <label className="setupPause">
+              <input type="checkbox" checked={closed} onChange={(e) => pause(e.target.checked)} />
+              <span>
+                Приостановить проверки до запуска
+                <small>Снимки будут поступать. Включите проверки в расписании после разметки.</small>
+              </span>
+            </label>
+            <details>
+              <summary>Дополнительные настройки</summary>
+              <div className="form mt-3">
+                <label>
+                  Код салона
+                  <input value={code} maxLength={64} onChange={(e) => setSlug(e.target.value)} />
+                </label>
+                <label>
+                  Контактный email
+                  <input name="email" type="email" maxLength={255} />
+                </label>
+                <label>
+                  Тариф
+                  <select name="plan" defaultValue="pro">
+                    <option value="free">Free</option>
+                    <option value="pro">Pro</option>
+                    <option value="enterprise">Enterprise</option>
+                  </select>
+                </label>
+                <label>
+                  Лимит камер
+                  <input type="number" name="max" min="1" defaultValue={8} required />
+                </label>
+              </div>
+            </details>
+            {error && (
+              <div role="alert" className="err">
+                {error}
+              </div>
+            )}
+            <div className="actions">
+              <button type="submit" className="cta" disabled={loading || !name.trim()}>
+                {loading ? "Создаём…" : "Создать и настроить"}
+                <ArrowRight size={16} />
+              </button>
+              <Dialog.Close asChild>
+                <button type="button" className="outlineBtn" disabled={loading}>
+                  Отмена
+                </button>
+              </Dialog.Close>
+            </div>
+          </form>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }
 
@@ -219,14 +453,20 @@ function TenantDetailDialog({
   onClose: () => void;
   onRefresh: () => void;
 }) {
+  const guard = usePersonalKeyGuard();
   const [visible, reveal] = useState(false);
   const [copied, setCopied] = useState(false);
   const [showAddUser, setShowAddUser] = useState(false);
   const [confirmRegen, setConfirmRegen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
-  const copyKey = () => {
-    navigator.clipboard.writeText(tenant.api_key);
+  const copyKey = async () => {
+    try {
+      await navigator.clipboard.writeText(tenant.api_key);
+    } catch {
+      window.prompt("Скопируйте технический ключ", tenant.api_key);
+      return;
+    }
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
@@ -262,7 +502,7 @@ function TenantDetailDialog({
     <Dialog.Root
       open
       onOpenChange={(open) => {
-        if (!open) onClose();
+        if (!open) guard.requestClose(onClose);
       }}
     >
       <Dialog.Portal>
@@ -270,6 +510,7 @@ function TenantDetailDialog({
         <Dialog.Content className="fixed z-50 top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[95vw] max-w-2xl max-h-[85vh] overflow-y-auto glass-card p-6 shadow-2xl space-y-4">
           <div className="flex items-center justify-between">
             <Dialog.Title className="text-lg font-bold">{tenant.name}</Dialog.Title>
+            <Dialog.Description className="sr-only">Доступы и настройки салона</Dialog.Description>
             <Dialog.Close asChild>
               <button
                 className="p-1.5 rounded-lg hover:bg-[var(--surface-2)] transition-colors"
@@ -281,330 +522,198 @@ function TenantDetailDialog({
             </Dialog.Close>
           </div>
 
-          {tenant.slug !== "legacy" && tenant.is_active && <PersonalKey tenant={tenant} finish={onRefresh} />}
-          <details className="glass-card-sm p-3">
-            <summary className="cursor-pointer text-xs text-slate-500">
-              Технический ключ салона для интеграций
-            </summary>
-            <div className="flex items-center gap-2 flex-wrap">
-              <code className="flex-1 font-mono text-sm break-all min-w-0" style={{ color: "var(--accent)" }}>
-                {visible ? tenant.api_key : "••••••••••••••••"}
-              </code>
-              <button className="link" onClick={() => reveal(!visible)}>
-                {visible ? "Скрыть" : "Показать"}
+          {tenant.slug !== "legacy" && tenant.is_active && (
+            <PersonalKey tenant={tenant} guard={guard} finish={onRefresh} />
+          )}
+          <div className="space-y-4" inert={guard.locked}>
+            <details className="glass-card-sm p-3">
+              <summary className="cursor-pointer text-xs text-slate-500">
+                Технический ключ салона для интеграций
+              </summary>
+              <div className="flex items-center gap-2 flex-wrap">
+                <code className="flex-1 font-mono text-sm break-all min-w-0" style={{ color: "var(--accent)" }}>
+                  {visible ? tenant.api_key : "••••••••••••••••"}
+                </code>
+                <button className="link" onClick={() => reveal(!visible)}>
+                  {visible ? "Скрыть" : "Показать"}
+                </button>
+                <button
+                  onClick={copyKey}
+                  className="flex items-center gap-1 text-xs shrink-0 p-1.5 rounded-lg hover:bg-[var(--surface-2)] transition-colors"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  <Copy size={12} />
+                  {copied ? "Скопировано" : "Копировать"}
+                </button>
+                <button
+                  onClick={() => setConfirmRegen(true)}
+                  className="flex items-center gap-1 text-xs shrink-0 p-1.5 rounded-lg hover:bg-[rgba(255,59,92,0.1)] transition-colors"
+                  style={{ color: "var(--red)" }}
+                >
+                  <Key size={12} />
+                  Заменить
+                </button>
+              </div>
+            </details>
+
+            {/* Telegram Setup */}
+            <div className="actions">
+              <button className="cta" onClick={() => openSalon(tenant.id, "notifications")}>
+                <Send size={16} />
+                Telegram
               </button>
-              <button
-                onClick={copyKey}
-                className="flex items-center gap-1 text-xs shrink-0 p-1.5 rounded-lg hover:bg-[var(--surface-2)] transition-colors"
-                style={{ color: "var(--text-muted)" }}
+              <button className="outlineBtn" onClick={() => openSalon(tenant.id, "cameras")}>
+                Камеры
+              </button>
+              <button className="outlineBtn" onClick={() => openSalon(tenant.id, "zones")}>
+                Зоны
+              </button>
+              <button className="outlineBtn" onClick={() => openSalon(tenant.id, "schedule")}>
+                Расписание
+              </button>
+            </div>
+
+            {/* Confirm regeneration */}
+            {confirmRegen && (
+              <div
+                className="glass-card-sm p-3 flex items-center gap-3"
+                style={{ borderColor: "rgba(255,59,92,0.3)" }}
               >
-                <Copy size={12} />
-                {copied ? "Скопировано" : "Копировать"}
-              </button>
+                <AlertTriangle size={16} style={{ color: "var(--red)" }} className="shrink-0" />
+                <p className="text-xs flex-1" style={{ color: "var(--text)" }}>
+                  Перегенерировать ключ? Все агенты потеряют доступ!
+                </p>
+                <button
+                  onClick={handleRegenerate}
+                  className="text-xs px-3 py-1 rounded-lg font-medium"
+                  style={{ background: "rgba(255,59,92,0.15)", color: "var(--red)" }}
+                >
+                  Да
+                </button>
+                <button
+                  onClick={() => setConfirmRegen(false)}
+                  className="text-xs px-3 py-1 rounded-lg"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  Нет
+                </button>
+              </div>
+            )}
+
+            {/* Delete tenant */}
+            {!confirmDelete ? (
               <button
-                onClick={() => setConfirmRegen(true)}
-                className="flex items-center gap-1 text-xs shrink-0 p-1.5 rounded-lg hover:bg-[rgba(255,59,92,0.1)] transition-colors"
+                onClick={() => setConfirmDelete(true)}
+                className="flex items-center gap-1.5 text-xs transition-colors p-1.5 rounded-lg hover:bg-[rgba(255,59,92,0.1)]"
                 style={{ color: "var(--red)" }}
               >
-                <Key size={12} />
-                Заменить
+                <Trash2 size={12} />
+                Удалить салон
               </button>
-            </div>
-          </details>
-
-          {/* Telegram Setup */}
-          <div className="actions">
-            <button className="cta" onClick={() => openSalon(tenant.id, "notifications")}>
-              <Send size={16} />
-              Telegram
-            </button>
-            <button className="outlineBtn" onClick={() => openSalon(tenant.id, "cameras")}>
-              Камеры
-            </button>
-            <button className="outlineBtn" onClick={() => openSalon(tenant.id, "zones")}>
-              Зоны
-            </button>
-            <button className="outlineBtn" onClick={() => openSalon(tenant.id, "schedule")}>
-              Расписание
-            </button>
-          </div>
-
-          {/* Confirm regeneration */}
-          {confirmRegen && (
-            <div
-              className="glass-card-sm p-3 flex items-center gap-3"
-              style={{ borderColor: "rgba(255,59,92,0.3)" }}
-            >
-              <AlertTriangle size={16} style={{ color: "var(--red)" }} className="shrink-0" />
-              <p className="text-xs flex-1" style={{ color: "var(--text)" }}>
-                Перегенерировать ключ? Все агенты потеряют доступ!
-              </p>
-              <button
-                onClick={handleRegenerate}
-                className="text-xs px-3 py-1 rounded-lg font-medium"
-                style={{ background: "rgba(255,59,92,0.15)", color: "var(--red)" }}
-              >
-                Да
-              </button>
-              <button
-                onClick={() => setConfirmRegen(false)}
-                className="text-xs px-3 py-1 rounded-lg"
-                style={{ color: "var(--text-muted)" }}
-              >
-                Нет
-              </button>
-            </div>
-          )}
-
-          {/* Delete tenant */}
-          {!confirmDelete ? (
-            <button
-              onClick={() => setConfirmDelete(true)}
-              className="flex items-center gap-1.5 text-xs transition-colors p-1.5 rounded-lg hover:bg-[rgba(255,59,92,0.1)]"
-              style={{ color: "var(--red)" }}
-            >
-              <Trash2 size={12} />
-              Удалить салон
-            </button>
-          ) : (
-            <div
-              className="glass-card-sm p-3 flex items-center gap-3"
-              style={{ borderColor: "rgba(255,59,92,0.3)" }}
-            >
-              <AlertTriangle size={16} style={{ color: "var(--red)" }} className="shrink-0" />
-              <p className="text-xs flex-1" style={{ color: "var(--text)" }}>
-                Удалить {tenant.name}? Все данные (камеры, визиты, зоны) будут удалены!
-              </p>
-              <button
-                onClick={handleDeleteTenant}
-                className="text-xs px-3 py-1 rounded-lg font-medium"
-                style={{ background: "rgba(255,59,92,0.15)", color: "var(--red)" }}
-              >
-                Да
-              </button>
-              <button
-                onClick={() => setConfirmDelete(false)}
-                className="text-xs px-3 py-1 rounded-lg"
-                style={{ color: "var(--text-muted)" }}
-              >
-                Нет
-              </button>
-            </div>
-          )}
-
-          {/* Agents */}
-          <div>
-            <h4 className="text-sm font-medium mb-2">Агенты ({tenant.agents.length})</h4>
-            {tenant.agents.length === 0 ? (
-              <p className="text-xs" style={{ color: "var(--text-muted)" }}>
-                Нет подключенных агентов
-              </p>
             ) : (
+              <div
+                className="glass-card-sm p-3 flex items-center gap-3"
+                style={{ borderColor: "rgba(255,59,92,0.3)" }}
+              >
+                <AlertTriangle size={16} style={{ color: "var(--red)" }} className="shrink-0" />
+                <p className="text-xs flex-1" style={{ color: "var(--text)" }}>
+                  Удалить {tenant.name}? Все данные (камеры, визиты, зоны) будут удалены!
+                </p>
+                <button
+                  onClick={handleDeleteTenant}
+                  className="text-xs px-3 py-1 rounded-lg font-medium"
+                  style={{ background: "rgba(255,59,92,0.15)", color: "var(--red)" }}
+                >
+                  Да
+                </button>
+                <button
+                  onClick={() => setConfirmDelete(false)}
+                  className="text-xs px-3 py-1 rounded-lg"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  Нет
+                </button>
+              </div>
+            )}
+
+            {/* Agents */}
+            <div>
+              <h4 className="text-sm font-medium mb-2">Агенты ({tenant.agents.length})</h4>
+              {tenant.agents.length === 0 ? (
+                <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+                  Нет подключенных агентов
+                </p>
+              ) : (
+                <div className="space-y-1">
+                  {tenant.agents.map((a) => (
+                    <div key={a.id} className="flex items-center gap-3 glass-card-sm p-2.5 text-xs">
+                      <div
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{ background: a.status === "online" ? "var(--green)" : "var(--red)" }}
+                      />
+                      <span className="truncate">{a.agent_name || a.id}</span>
+                      <span className="hidden sm:inline truncate" style={{ color: "var(--text-muted)" }}>
+                        {a.hostname}
+                      </span>
+                      <span className="ml-auto shrink-0 font-mono" style={{ color: "var(--text-muted)" }}>
+                        {a.cameras_count} cam
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Users */}
+            <div>
+              <div className="flex items-center justify-between mb-2">
+                <h4 className="text-sm font-medium">Пользователи ({tenant.users.length})</h4>
+                <button
+                  onClick={() => setShowAddUser(true)}
+                  className="text-xs flex items-center gap-1 transition-colors"
+                  style={{ color: "var(--accent)" }}
+                >
+                  <Plus size={12} />
+                  Добавить
+                </button>
+              </div>
               <div className="space-y-1">
-                {tenant.agents.map((a) => (
-                  <div key={a.id} className="flex items-center gap-3 glass-card-sm p-2.5 text-xs">
-                    <div
-                      className="w-2 h-2 rounded-full shrink-0"
-                      style={{ background: a.status === "online" ? "var(--green)" : "var(--red)" }}
-                    />
-                    <span className="truncate">{a.agent_name || a.id}</span>
-                    <span className="hidden sm:inline truncate" style={{ color: "var(--text-muted)" }}>
-                      {a.hostname}
+                {tenant.users.map((u) => (
+                  <div
+                    key={u.id}
+                    className="flex items-center gap-3 glass-card-sm p-2.5 text-xs flex-wrap sm:flex-nowrap"
+                  >
+                    <span className="truncate">{u.telegram_role ? u.name : u.email}</span>
+                    <span className="hidden sm:inline" style={{ color: "var(--text-muted)" }}>
+                      {u.telegram_role ? "Личный ключ" : u.name}
                     </span>
-                    <span className="ml-auto shrink-0 font-mono" style={{ color: "var(--text-muted)" }}>
-                      {a.cameras_count} cam
+                    <span className="rounded-lg px-2 py-0.5 text-[10px] uppercase font-mono glass-card-sm">
+                      {u.telegram_role ? roleLabels[u.telegram_role] : u.role}
                     </span>
+                    <button
+                      onClick={() => handleDeleteUser(u.id)}
+                      className="ml-auto p-1 rounded-lg hover:bg-[rgba(255,59,92,0.1)] transition-colors shrink-0"
+                      style={{ color: "var(--text-muted)" }}
+                      title={u.telegram_role ? "Отозвать ключ" : "Удалить пользователя"}
+                    >
+                      {u.telegram_role ? "Отозвать ключ" : <Trash2 size={12} />}
+                    </button>
                   </div>
                 ))}
               </div>
+            </div>
+
+            {showAddUser && (
+              <AddUserForm
+                tenantId={tenant.id}
+                onClose={() => setShowAddUser(false)}
+                onCreated={() => {
+                  setShowAddUser(false);
+                  onRefresh();
+                }}
+              />
             )}
           </div>
-
-          {/* Users */}
-          <div>
-            <div className="flex items-center justify-between mb-2">
-              <h4 className="text-sm font-medium">Пользователи ({tenant.users.length})</h4>
-              <button
-                onClick={() => setShowAddUser(true)}
-                className="text-xs flex items-center gap-1 transition-colors"
-                style={{ color: "var(--accent)" }}
-              >
-                <Plus size={12} />
-                Добавить
-              </button>
-            </div>
-            <div className="space-y-1">
-              {tenant.users.map((u) => (
-                <div
-                  key={u.id}
-                  className="flex items-center gap-3 glass-card-sm p-2.5 text-xs flex-wrap sm:flex-nowrap"
-                >
-                  <span className="truncate">{u.telegram_role ? u.name : u.email}</span>
-                  <span className="hidden sm:inline" style={{ color: "var(--text-muted)" }}>
-                    {u.telegram_role ? "Личный ключ" : u.name}
-                  </span>
-                  <span className="rounded-lg px-2 py-0.5 text-[10px] uppercase font-mono glass-card-sm">
-                    {u.telegram_role ? roleLabels[u.telegram_role] : u.role}
-                  </span>
-                  <button
-                    onClick={() => handleDeleteUser(u.id)}
-                    className="ml-auto p-1 rounded-lg hover:bg-[rgba(255,59,92,0.1)] transition-colors shrink-0"
-                    style={{ color: "var(--text-muted)" }}
-                    title={u.telegram_role ? "Отозвать ключ" : "Удалить пользователя"}
-                  >
-                    {u.telegram_role ? "Отозвать ключ" : <Trash2 size={12} />}
-                  </button>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {showAddUser && (
-            <AddUserForm
-              tenantId={tenant.id}
-              onClose={() => setShowAddUser(false)}
-              onCreated={() => {
-                setShowAddUser(false);
-                onRefresh();
-              }}
-            />
-          )}
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
-  );
-}
-
-function CreateTenantDialog({ onClose, onCreated }: { onClose: () => void; onCreated: () => void }) {
-  const [name, setName] = useState("");
-  const [slug, setSlug] = useState("");
-  const [plan, setPlan] = useState("pro");
-  const [maxCams, setMaxCams] = useState(8);
-  const [contactEmail, setContactEmail] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [result, setResult] = useState<{ api_key: string } | null>(null);
-  const [error, setError] = useState("");
-
-  const handleSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    setLoading(true);
-    setError("");
-    try {
-      const res = await adminApi.createTenant({
-        name,
-        slug: slug || name.toLowerCase().replace(/\s+/g, "-"),
-        plan,
-        max_cameras: maxCams,
-        contact_email: contactEmail || undefined,
-      });
-      setResult(res);
-    } catch {
-      setError("Ошибка создания салона");
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  return (
-    <Dialog.Root
-      open
-      onOpenChange={(open) => {
-        if (!open) onClose();
-      }}
-    >
-      <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-50 modal-backdrop" />
-        <Dialog.Content className="fixed z-50 top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[95vw] max-w-md glass-card p-6 shadow-2xl">
-          {result ? (
-            <div className="space-y-4">
-              <Dialog.Title className="text-lg font-bold">Салон создан!</Dialog.Title>
-              <div className="glass-card-sm p-3">
-                <div className="text-xs mb-1" style={{ color: "var(--text-muted)" }}>
-                  API Key (сохраните!)
-                </div>
-                <code className="font-mono text-sm break-all" style={{ color: "var(--accent)" }}>
-                  {result.api_key}
-                </code>
-              </div>
-              <button
-                onClick={onCreated}
-                className="w-full rounded-xl py-3 font-medium text-sm"
-                style={{ background: "var(--accent)", color: "#ffffff" }}
-              >
-                Готово
-              </button>
-            </div>
-          ) : (
-            <form onSubmit={handleSubmit} className="space-y-3">
-              <Dialog.Title className="text-lg font-bold">Новый салон</Dialog.Title>
-              <input
-                value={name}
-                onChange={(e) => {
-                  setName(e.target.value);
-                  if (!slug || slug === name.toLowerCase().replace(/\s+/g, "-"))
-                    setSlug(e.target.value.toLowerCase().replace(/\s+/g, "-"));
-                }}
-                placeholder="Название салона"
-                className="w-full glass-input px-4 py-2.5 text-sm"
-              />
-              <input
-                value={slug}
-                onChange={(e) => setSlug(e.target.value)}
-                placeholder="Код салона"
-                className="w-full glass-input px-4 py-2.5 text-sm font-mono"
-              />
-              <input
-                value={contactEmail}
-                onChange={(e) => setContactEmail(e.target.value)}
-                placeholder="Контактный email"
-                type="email"
-                className="w-full glass-input px-4 py-2.5 text-sm"
-              />
-              <div className="flex gap-3">
-                <select
-                  value={plan}
-                  onChange={(e) => setPlan(e.target.value)}
-                  className="flex-1 glass-input px-4 py-2.5 text-sm"
-                >
-                  <option value="free">Free</option>
-                  <option value="pro">Pro</option>
-                  <option value="enterprise">Enterprise</option>
-                </select>
-                <input
-                  type="number"
-                  value={maxCams}
-                  onChange={(e) => setMaxCams(parseInt(e.target.value))}
-                  placeholder="Max cameras"
-                  className="w-24 glass-input px-4 py-2.5 text-sm"
-                />
-              </div>
-              {error && (
-                <div className="flex items-center gap-2 text-xs" style={{ color: "var(--red)" }}>
-                  <AlertTriangle size={12} />
-                  {error}
-                </div>
-              )}
-              <div className="flex gap-2 pt-2">
-                <Dialog.Close asChild>
-                  <button
-                    type="button"
-                    className="flex-1 rounded-xl py-2.5 text-sm glass-card-sm transition-colors"
-                    style={{ color: "var(--text-muted)" }}
-                  >
-                    Отмена
-                  </button>
-                </Dialog.Close>
-                <button
-                  type="submit"
-                  disabled={loading || !name}
-                  className="flex-1 rounded-xl py-2.5 font-medium text-sm disabled:opacity-50 transition-all"
-                  style={{ background: "var(--accent)", color: "#ffffff" }}
-                >
-                  {loading ? "Создание…" : "Создать"}
-                </button>
-              </div>
-            </form>
-          )}
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
@@ -824,119 +933,5 @@ function HikConnectSetup() {
         </div>
       )}
     </div>
-  );
-}
-
-const roleLabels = { owner: "Владелец", manager: "Управляющий", admin: "Смена" };
-function PersonalKey({ tenant, finish }: { tenant: TenantDetail; finish: () => void }) {
-  const [name, setName] = useState(""),
-    [role, setRole] = useState<TelegramRole>("owner");
-  const [open, setOpen] = useState(false),
-    [busy, setBusy] = useState(false);
-  const [key, setKey] = useState(""),
-    [err, setErr] = useState(""),
-    [copied, setCopied] = useState(false);
-  async function create(e: FormEvent) {
-    e.preventDefault();
-    if (busy || key || !name.trim()) return;
-    setBusy(true);
-    setErr("");
-    try {
-      const data = await adminApi.issueKey(tenant.id, name.trim(), role);
-      setKey(data.access_key);
-    } catch {
-      setErr("Не удалось получить ключ. Проверьте список пользователей перед повторной выдачей.");
-    } finally {
-      setBusy(false);
-    }
-  }
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(key);
-      setCopied(true);
-      setErr("");
-    } catch {
-      setErr("Выделите ключ в поле и скопируйте вручную.");
-    }
-  }
-  if (!open)
-    return (
-      <button className="cta" onClick={() => setOpen(true)}>
-        <Key size={16} />
-        Выдать личный ключ
-      </button>
-    );
-  return (
-    <form className="form rounded-2xl bg-blue-50 p-4 text-sm" onSubmit={create}>
-      <strong className="flex items-center gap-2">
-        <Key size={16} />
-        {key ? "Ключ готов" : "Личный доступ"} · {tenant.name}
-      </strong>
-      {key ? (
-        <>
-          <p>
-            {name} · {roleLabels[role]}. Ключ виден только сейчас. Передайте его лично получателю.
-          </p>
-          <label>
-            Личный ключ
-            <input readOnly className="font-mono" value={key} onFocus={(e) => e.target.select()} />
-          </label>
-          <p className="muted">
-            Для входа откройте{" "}
-            <a className="link" href="/?key" target="_blank" rel="noreferrer">
-              {location.host}/?key
-            </a>
-            , вставьте ключ и выберите «Подключить Telegram».
-          </p>
-          <div className="actions">
-            <button type="button" className="cta" onClick={copy}>
-              <Copy size={15} />
-              {copied ? "Скопировано" : "Скопировать ключ"}
-            </button>
-            <button type="button" className="outlineBtn" onClick={finish}>
-              Готово
-            </button>
-          </div>
-        </>
-      ) : (
-        <>
-          <label>
-            Кому выдаёте ключ
-            <input
-              required
-              maxLength={128}
-              placeholder="Имя получателя"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-            />
-          </label>
-          <label>
-            Уведомления Telegram
-            <select value={role} onChange={(e) => setRole(e.target.value as TelegramRole)}>
-              <option value="owner">Владелец · через 15 минут и итоги дня</option>
-              <option value="manager">Управляющий · через 4 минуты и итоги дня</option>
-              <option value="admin">Смена · сразу</option>
-            </select>
-          </label>
-          <p className="muted">
-            Все три варианта дают права администратора только этого салона. Для подписки без входа в кабинет
-            используйте приглашение в разделе «Telegram».
-          </p>
-          <div className="actions">
-            <button type="submit" className="cta" disabled={busy || !name.trim()}>
-              {busy ? "Выпуск…" : "Создать ключ"}
-            </button>
-            <button type="button" className="outlineBtn" disabled={busy} onClick={() => setOpen(false)}>
-              Отмена
-            </button>
-          </div>
-        </>
-      )}
-      {err && (
-        <p role="alert" className="err">
-          {err}
-        </p>
-      )}
-    </form>
   );
 }

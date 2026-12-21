@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import {
   clock,
+  dayString,
   duration,
   severity,
   statuses,
@@ -186,6 +187,65 @@ export function Metrics({
   );
 }
 
+function isTimer(item: Remark) {
+  return (
+    item.remark_code === "RB-CH3-UNATTENDED" ||
+    item.remark_code === "RB-CH11-RECEPTION-EMPTY" ||
+    item.type === "client.unattended" ||
+    item.type === "staff.absent"
+  );
+}
+
+function ReviewStatus({ item }: { item: Remark }) {
+  const pending = item.status === "new" && !!item.ended_at;
+  return (
+    <span className={pending ? "pill" : "pill " + item.status}>
+      <span className="sr-only">Разбор · </span>
+      {pending ? "Ждёт разбора" : statuses[item.status]}
+    </span>
+  );
+}
+
+function escalation(level: number) {
+  if (level === 1) return "Уровень 1 · Управляющий";
+  if (level === 2) return "Уровень 2 · Владелец";
+  return level > 0 ? "Уровень " + level : "Смена · Без эскалации";
+}
+
+function localTime(at: string, start: string, timeZone: string, seconds = true) {
+  const date = new Date(at);
+  const sameDay = dayString(timeZone, date) === dayString(timeZone, new Date(start));
+  const time = clock(at, timeZone, seconds);
+  return sameDay ? time : time + ", " + date.toLocaleDateString("ru", { timeZone });
+}
+
+function Episode({ item, zone, compact = false }: { item: Remark; zone: string; compact?: boolean }) {
+  const at = (stamp: string) => localTime(stamp, item.created_at, zone, !compact);
+  const seen = item.last_seen_at ? "Последнее подтверждение в " + at(item.last_seen_at) : null;
+  const ended = item.ended_at ? "С " + at(item.ended_at) + " ИИ больше не подтверждает нарушение" : null;
+  if (compact)
+    return (
+      <small className="text-slate-600">
+        {item.ended_at
+          ? "С " + at(item.ended_at) + " нет подтверждений ИИ"
+          : seen || "Нет данных о подтверждениях ИИ"}
+      </small>
+    );
+  return (
+    <section className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm">
+      <h3 className="mb-1 flex items-center gap-2 font-semibold">
+        <Video size={16} aria-hidden /> Наблюдение ИИ
+      </h3>
+      {seen && <p>{seen}</p>}
+      {ended && <p>{ended}.</p>}
+      {!seen && !ended && <p>Нет данных о последних подтверждениях.</p>}
+      {ended && (item.status === "new" || item.status === "acknowledged" || item.status === "disputed") && (
+        <p className="muted mt-1 text-xs">Перед закрытием замечания проверьте, что произошло.</p>
+      )}
+    </section>
+  );
+}
+
 type ListProps = {
   compact: boolean;
   rows: Remark[];
@@ -250,7 +310,7 @@ export function Remarks({
               <option value="">Все статусы</option>
               {Object.entries(statuses).map(([v, n]) => (
                 <option key={v} value={v}>
-                  {n}
+                  {v === "new" ? "Новые и ждущие разбора" : n}
                 </option>
               ))}
             </select>
@@ -273,34 +333,44 @@ export function Remarks({
             <span>Замечание</span>
             <span>Салон</span>
             <span>Важность</span>
-            <span>Время</span>
-            <span>Статус</span>
+            <span>Создано</span>
+            <span>Разбор</span>
           </div>
-          {display.map((item) => (
-            <button key={item.id} className="entry" onClick={() => select(item)}>
-              <div className="what">
-                <span className="thumb">
-                  <Picture path={item.snapshot_url} />
-                </span>
-                <div>
-                  <strong>{item.title || item.description || item.type}</strong>
-                  <small>
-                    {item.zone_name || cams.find((x) => x.id === item.camera_id)?.name || item.camera_id}
-                  </small>
+          {display.map((item) => {
+            const salon = salons.find((x) => x.id === item.tenant_id);
+            const zone = item.timezone || salon?.timezone || timezone;
+            return (
+              <button key={item.id} className="entry" onClick={() => select(item)}>
+                <div className="what">
+                  <span className="thumb">
+                    <Picture path={item.snapshot_url} />
+                  </span>
+                  <div className="min-w-0 wrap-anywhere">
+                    <strong>{item.title || item.description || item.type}</strong>
+                    <small>
+                      {item.zone_name || cams.find((x) => x.id === item.camera_id)?.name || item.camera_id}
+                    </small>
+                    {isTimer(item) && <Episode item={item} zone={zone} compact />}
+                  </div>
                 </div>
-              </div>
-              <span className="where">
-                {salons.find((x) => x.id === item.tenant_id)?.name || "Мой салон"}
-              </span>
-              <span className="level">
-                <i className={item.severity} />
-                {severity[item.severity] || item.severity}
-              </span>
-              <time>{clock(item.created_at, timezone)}</time>
-              <span className={"pill " + item.status}>{statuses[item.status]}</span>
-              <ChevronRight size={16} />
-            </button>
-          ))}
+                <span className="where wrap-anywhere">
+                  {salon?.name || "Мой салон"}
+                  {item.escalated_level > 0 && (
+                    <small className="mt-1 block text-[11px] text-slate-600">
+                      {escalation(item.escalated_level)}
+                    </small>
+                  )}
+                </span>
+                <span className="level">
+                  <i className={item.severity} />
+                  {severity[item.severity] || item.severity}
+                </span>
+                <time dateTime={item.created_at}>{clock(item.created_at, zone)}</time>
+                <ReviewStatus item={item} />
+                <ChevronRight size={16} />
+              </button>
+            );
+          })}
         </>
       ) : (
         <div className="empty">
@@ -337,7 +407,10 @@ export function Modal({
     <dialog
       ref={ref}
       className={wide ? "wide" : ""}
-      onCancel={close}
+      onCancel={(event) => {
+        event.preventDefault();
+        close();
+      }}
       onClick={(e) => {
         if (e.target === e.currentTarget) close();
       }}
@@ -400,15 +473,35 @@ export function Review({
     }
   }
   const camera = cams.find((c) => c.id === item.camera_id);
+  const salon = salons.find((s) => s.id === item.tenant_id);
+  const zone = item.timezone || salon?.timezone || timezone;
+  const timer = isTimer(item);
   return (
     <Modal title={item.title || "Замечание №" + item.id} close={close}>
-      <div className="row">
-        <span className={"pill " + item.status}>{statuses[item.status]}</span>
+      <div className="row flex-wrap">
+        <small>{salon?.name || "Мой салон"}</small>
         <small>
-          {salons.find((s) => s.id === item.tenant_id)?.name} ·{" "}
-          {new Date(item.created_at).toLocaleString("ru", { timeZone: timezone })}
+          Создано{" "}
+          <time dateTime={item.created_at}>
+            {new Date(item.created_at).toLocaleString("ru", {
+              timeZone: zone,
+              timeZoneName: "short",
+            })}
+          </time>
         </small>
       </div>
+      {timer && <Episode item={item} zone={zone} />}
+      <section className="space-y-1 text-sm">
+        <div className="row flex-wrap">
+          <strong>Разбор замечания</strong>
+          <ReviewStatus item={item} />
+        </div>
+        {(timer || item.escalated_level > 0) && <p className="muted">{escalation(item.escalated_level)}</p>}
+        {item.acknowledged_at && item.acknowledged_at !== item.resolved_at && (
+          <p>Первая реакция в {localTime(item.acknowledged_at, item.created_at, zone)}</p>
+        )}
+        {item.resolved_at && <p>Решение принято в {localTime(item.resolved_at, item.created_at, zone)}</p>}
+      </section>
       {item.snapshot_url ? (
         <div className="evidence">
           <Picture path={item.snapshot_url} />
@@ -420,6 +513,7 @@ export function Review({
         <strong>
           {item.zone_name || camera?.name} · {severity[item.severity]}
         </strong>
+        {timer && <p className="muted mt-2 text-xs">При создании замечания</p>}
         <p>{item.description}</p>
       </div>
       {item.vlm_verdict && (
