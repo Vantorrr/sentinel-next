@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 from urllib.parse import urlsplit
+from weakref import WeakValueDictionary
 
 import httpx
 import redis.asyncio as redis
@@ -196,6 +197,10 @@ class HikOpenApiClient:
         self._inventory_until = 0.0
         self._inventory: dict[tuple[str, int], bool | None] = {}
         self._budget = budget or RequestBudget()
+        # A recorder services all of its channels. Never start overlapping
+        # capture commands for it, even when a manual request races a poll.
+        # Do not keep arbitrary serials supplied to the API in a permanent map.
+        self._captures: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     @property
     def base_url(self) -> str:
@@ -295,11 +300,15 @@ class HikOpenApiClient:
                 "Snapshot needs a device serial and a channel number of 1 or greater.",
             )
 
-        response = await self._request(
-            "POST",
-            CAPTURE_PATH,
-            {"deviceSerial": serial, "channelNo": int(channel_no)},
-        )
+        turn = self._captures.setdefault(serial.upper(), asyncio.Lock())
+        async with turn:
+            response = await self._request(
+                "POST",
+                CAPTURE_PATH,
+                {"deviceSerial": serial, "channelNo": int(channel_no)},
+            )
+        # The signed JPEG is hosted separately. A slow download should never
+        # hold the recorder queue, nor should it use another capture slot.
         return await self._snapshot_from_response(response, serial, int(channel_no))
 
     # ── Token ────────────────────────────────────────────────────────────────

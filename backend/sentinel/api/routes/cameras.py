@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import Response
@@ -41,6 +42,13 @@ class TestConnectionRequest(BaseModel):
     url: str = Field(..., description="RTSP URL to test")
 
 
+class ReceptionTimer(BaseModel):
+    state: Literal["occupied", "uncertain", "counting", "confirmed", "paused"]
+    observed_sec: int
+    threshold_sec: int
+    samples: int
+
+
 class CameraResponse(BaseModel):
     id: str
     name: str
@@ -65,6 +73,7 @@ class CameraResponse(BaseModel):
     hik_channel_online: bool | None = None
     analysis_active: bool = False
     rules_active: bool = False
+    reception_timer: ReceptionTimer | None = None
     entry_reception_checks: list[str] = Field(default_factory=list)
     zones_configured: bool | None = None
     last_rule_check_at: str | None = None

@@ -383,6 +383,12 @@ export interface Camera {
   analysis_active?: boolean;
   rules_active?: boolean;
   entry_reception_checks?: string[];
+  reception_timer?: {
+    state: "occupied" | "uncertain" | "counting" | "confirmed" | "paused";
+    observed_sec: number;
+    threshold_sec: number;
+    samples: number;
+  } | null;
   last_rule_check_at?: string | null;
   zones_configured?: boolean | null;
   hik_channel_online?: boolean | null;

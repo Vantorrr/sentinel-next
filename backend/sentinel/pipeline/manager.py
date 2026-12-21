@@ -226,7 +226,7 @@ class PipelineManager:
                             poll_interval_sec=config.poll_interval_sec,
                         )
                         self._zone_trackers[config.id] = tracker
-                        reader.on_snapshot_gap = tracker.reset
+                        reader.on_snapshot_gap = tracker.pause
                         processor = CameraProcessor(
                             reader=reader, detection_svc=self._detection,
                             tracking_svc=None, reid_svc=self._reid,
@@ -368,6 +368,11 @@ class PipelineManager:
             and state.last_analysis_ms and -5 <= now - state.last_analysis_ms / 1000 <= 30
         )
         checking = analyzing and checked is not None and -5 <= now - checked <= 30
+        timer = tracker.reception_timer() if tracker else None
+        if timer and not checking:
+            timer.update(state="paused", observed_sec=0, samples=0)
+        elif timer and cam.snapshots and last_error:
+            timer.update(state="paused", samples=0)
         return {
             "id": cam.id,
             "name": cam.name,
@@ -385,6 +390,7 @@ class PipelineManager:
             "analysis_status": state.analysis_status,
             "analysis_active": analyzing,
             "rules_active": checking,
+            "reception_timer": timer,
             "entry_reception_checks": sorted(tracker.checked_timers) if checking and tracker else [],
             "zones_configured": tracker.active if tracker else None,
             "last_rule_check_at": (

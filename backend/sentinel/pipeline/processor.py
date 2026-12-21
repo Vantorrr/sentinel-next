@@ -71,6 +71,7 @@ class CameraProcessor:
         self._announced_online = False
         self._policy: dict | None = None
         self._refresh_after = 0.0
+        self._last_snapshot_id: int | None = None
 
     async def _announce_first_frame(self) -> None:
         if self._announced_online:
@@ -128,12 +129,17 @@ class CameraProcessor:
             self._policy = await load_policy(self.tenant_id, self.camera_id)
             self._refresh_after = time.monotonic() + 4
         if self.reader.config.snapshots and self.reader.state.status != "online":
-            tracker.reset()
+            tracker.pause()
             return
+        skipped = self.reader.config.snapshots and self._last_snapshot_id is not None and (
+            frame.frame_id != self._last_snapshot_id + 1
+        )
         events = tracker.update(
             tracks, known, policy=self._policy, timestamp_ms=frame.timestamp_ms,
-            frame_width=frame.image.shape[1],
+            frame_width=frame.image.shape[1], snapshot_gap=frame.snapshot_gap or skipped,
         )
+        if self.reader.config.snapshots:
+            self._last_snapshot_id = frame.frame_id
         for zone_id, code in tracker.ended:
             await end_detection(self.tenant_id, self.camera_id, zone_id, code)
         jpeg = frame.jpeg

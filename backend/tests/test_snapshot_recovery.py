@@ -14,6 +14,7 @@ from sentinel.pipeline import camera
 from sentinel.pipeline.camera import CameraConfig, CameraReader, CameraStatus
 from sentinel.services.ai.zone_tracker import ZoneConfig, ZoneTracker
 from sentinel.services.hikconnect.openapi import (
+    HikOpenApiClient,
     HikOpenApiEncryptedError,
     HikOpenApiError,
     HikOpenApiTimeoutError,
@@ -67,6 +68,7 @@ class Capture:
 
 
 @pytest.mark.parametrize("error,code", [
+    (HikOpenApiError("OPEN000556", SECRET), "OPEN000556"),
     (HikOpenApiError("NETWORK", SECRET), "NETWORK"),
     (HikOpenApiError("DOWNLOAD", SECRET), "DOWNLOAD"),
     (HikOpenApiError("OPEN000888", SECRET), "OPEN000888"),
@@ -87,6 +89,7 @@ async def test_brief_failure_never_publishes_offline_or_fake_recovery(monkeypatc
     assert at == stamp == jpeg_at and jpeg == first.jpeg == JPEG and inventory is None
     assert code in message and SECRET not in message
     assert second.frame_id == 2 and second.jpeg == FRESH and second.timestamp_ms > first.timestamp_ms
+    assert second.snapshot_gap and not first.snapshot_gap
     assert run.reader.state.frames_received == 2 and run.reader.status == CameraStatus.ONLINE
     assert not run.reader.state.last_error and run.reader.state.retry_at == 0
     run.health.assert_awaited_once_with(None, recovery=False)
@@ -96,6 +99,54 @@ async def test_brief_failure_never_publishes_offline_or_fake_recovery(monkeypatc
     text = log.args[0].format(*log.args[1:])
     assert "private.invalid" not in text and "do-not-log" not in text
     assert f"code={code}" in text and "type=" in text
+
+
+async def test_capture_failure_retries_without_waiting_half_a_minute(monkeypatch):
+    failure = HikOpenApiError("OPEN000556", SECRET)
+    run = Capture(monkeypatch, JPEG, *([failure] * 6), FRESH)
+    await anext(run.stream)
+    assert (await anext(run.stream)).snapshot_gap
+    await run.stream.aclose()
+    assert [row[0] for row in run.errors] == [3, 5, 5, 5, 5, 5]
+    run.gap.assert_called_once_with()
+    assert run.health.await_args_list == [
+        call(None, recovery=False), call("OPEN000556"), call(None, recovery=True),
+    ]
+
+
+async def test_recorder_commands_queue_independently_of_other_devices_and_downloads():
+    client = HikOpenApiClient("key", "secret", http=AsyncMock())
+    started, release, download = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    commands = []
+
+    async def command(method, path, body):
+        serial, channel = body["deviceSerial"], body["channelNo"]
+        commands.append((serial, channel))
+        if serial == "NVR" and channel == 1:
+            started.set()
+            await release.wait()
+        return {}
+
+    async def jpeg(response, serial, channel):
+        if serial == "NVR" and channel == 1:
+            await download.wait()
+        return JPEG
+
+    client._request = command
+    client._snapshot_from_response = jpeg
+    async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+        first = group.create_task(client.capture_snapshot("NVR", 1))
+        await started.wait()
+        second = group.create_task(client.capture_snapshot("nvr", 2))
+        other = group.create_task(client.capture_snapshot("OTHER", 1))
+        assert await other == JPEG
+        assert commands == [("NVR", 1), ("OTHER", 1)]
+        release.set()
+        assert await second == JPEG
+        assert commands[-1] == ("nvr", 2)
+        assert not first.done()
+        download.set()
+        assert await first == JPEG
 
 
 async def test_first_frame_after_two_misses_is_an_initial_connection(monkeypatch):

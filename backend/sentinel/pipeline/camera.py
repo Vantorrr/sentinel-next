@@ -39,6 +39,7 @@ cfg = get_settings()
 
 _RETRY_SECONDS = (3, 6, 12, 20, 30)
 _SNAPSHOT_ERRORS = {
+    "OPEN000556": "Hik-Connect не смог получить снимок с регистратора",
     "NETWORK": "Не удалось связаться с Hik-Connect",
     "DOWNLOAD": "Не удалось скачать снимок из Hik-Connect",
     "QUOTA": "Недоступна общая очередь Hik-Connect",
@@ -115,6 +116,7 @@ class CameraFrame:
     image: np.ndarray  # BGR HxWx3
     is_demo: bool = False
     jpeg: bytes | None = None
+    snapshot_gap: bool = False
 
 
 class CameraReader:
@@ -260,6 +262,10 @@ class CameraReader:
                 else:
                     long_failures = 0
                     delay = _RETRY_SECONDS[min(short_failures, len(_RETRY_SECONDS) - 1)]
+                    # OPEN000556 can arrive after a lengthy device wait despite
+                    # the channel being online. Rejoin the recorder FIFO promptly.
+                    if code == "OPEN000556":
+                        delay = min(delay, max(5, config.poll_interval_sec))
                     short_failures += 1
                     expired = last_good is not None and now - last_good > 30
                     degraded = reported is not None or expired or short_failures >= 3
@@ -286,6 +292,7 @@ class CameraReader:
                 await asyncio.sleep(delay)
                 continue
 
+            interrupted = short_failures > 0 or long_failures > 0
             short_failures = long_failures = 0
             last_good = time.monotonic()
             self.state.retry_at = 0
@@ -297,7 +304,7 @@ class CameraReader:
             frame = CameraFrame(
                 camera_id=config.id, location_id=config.location_id,
                 frame_id=self._frame_counter, timestamp_ms=int(time.time() * 1000),
-                image=image, jpeg=jpeg,
+                image=image, jpeg=jpeg, snapshot_gap=interrupted,
             )
             if reported or self.state.frames_received == 1:
                 await self._report_health(None, recovery=reported is not None)

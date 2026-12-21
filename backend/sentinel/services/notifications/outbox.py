@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from loguru import logger
-from sqlalchemy import case, or_, select, update
+from sqlalchemy import and_, case, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,6 +27,8 @@ MANAGER_AT = 4 * 60
 OWNER_AT = 15 * 60
 FRESH = timedelta(seconds=30)
 MAX_ATTEMPTS = 7
+STALE_CONFIRMATION = "Подтверждение старше 30 с"
+CARD_KIND = {"admin": "incident", "manager": "manager", "owner": "owner"}
 TEST_COOLDOWN = timedelta(seconds=60)
 TEST_BODY = "✅ <b>Sentinel · Проверка доставки</b>\nБот подключён к этому чату. Отвечать не нужно."
 
@@ -75,22 +77,38 @@ async def queue_incident(db: AsyncSession, alert: Alert) -> None:
     )
     if level is None:
         return
-    roles = ["admin", "manager", "owner"][:level + 1]
+    roles = list(CARD_KIND)[:level + 1]
     targets = await recipients(db, alert.tenant_id, roles)
+    tenant = await db.get(Tenant, alert.tenant_id)
+    seen = utc(alert.last_seen_at)
+    can_resume = bool(tenant and seen <= now and is_open(tenant, now) and is_open(tenant, seen))
     previous_level = alert.escalated_level or 0
     for target in targets:
         tier = roles.index(target.role)
         key = f"incident:{alert.id}:{target.chat_id}"
-        await db.execute(insert(Job).values(
+        kind = CARD_KIND[target.role]
+        statement = insert(Job).values(
             dedupe_key=key, tenant_id=alert.tenant_id, alert_id=alert.id,
-            target_id=target.id, revision=revision, kind=("incident", "manager", "owner")[tier],
-        ).on_conflict_do_nothing(index_elements=["dedupe_key"]))
+            target_id=target.id, revision=revision, kind=kind,
+        )
+        # A stale first send reserves this chat's unique key. Only a genuinely
+        # newer observation may reuse it, without resetting the retry budget.
+        await db.execute(statement.on_conflict_do_update(
+            index_elements=["dedupe_key"],
+            set_={"status": "pending", "revision": revision, "last_error": None, "next_attempt_at": now},
+            where=and_(
+                can_resume, Job.status == "cancelled", Job.last_error == STALE_CONFIRMATION,
+                Job.next_attempt_at < seen, Job.attempts < MAX_ATTEMPTS,
+                Job.message_id.is_(None), Job.sent_at.is_(None),
+                Job.tenant_id == alert.tenant_id, Job.alert_id == alert.id,
+                Job.target_id == target.id, Job.kind == kind,
+            ),
+        ))
         alert.escalated_level = max(alert.escalated_level or 0, tier)
     if (alert.escalated_level or 0) > previous_level:
         # Incident cards are rendered from Alert. Keep the escalation time in
         # their job body because subsequent edits overwrite sent_at, including
         # when several roles share the same chat and there is only one card.
-        tenant = await db.get(Tenant, alert.tenant_id)
         stamp = now.astimezone(ZoneInfo(tenant.timezone)).strftime("%H:%M")
         await db.execute(update(Job).where(Job.alert_id == alert.id).values(body=stamp))
 
@@ -121,6 +139,8 @@ async def camera_health(
         label = "Не удалось обновить токен Hik-Connect"
     elif code == "OPEN000555":
         label += " · OPEN000555"
+    elif code == "OPEN000556":
+        label = "Hik-Connect не удалось сделать снимок · OPEN000556. Повторяем автоматически"
     elif status == "timeout":
         label = {
             "DOWNLOAD": "Не удалось скачать снимок из облака",
@@ -171,11 +191,18 @@ async def _deliver(db: AsyncSession, api: TelegramAPI, job: Job, now: datetime) 
         if not alert or not tenant or tenant.id != alert.tenant_id or target.role == "support":
             return False
         if not job.message_id:
-            if alert.status != "new" or alert.ended_at:
+            if (alert.status != "new" or alert.ended_at or job.sent_at
+                    or job.kind != CARD_KIND.get(target.role)
+                    or job.dedupe_key != f"incident:{alert.id}:{target.chat_id}"):
                 return False
-            if alert.remark_code and (not is_open(tenant, now) or level_due(alert, now) is None):
+            if alert.remark_code and not is_open(tenant, now):
                 return False
-            if job.kind in ("manager", "owner") and level_due(alert, now) is None:
+            if (alert.remark_code or job.kind in ("manager", "owner")) and level_due(alert, now) is None:
+                if alert.last_seen_at and now - utc(alert.last_seen_at) > FRESH and is_open(tenant, now):
+                    job.last_error = STALE_CONFIRMATION
+                    # For a cancelled job this is the earliest time after which
+                    # a new frame can make the original delivery eligible again.
+                    job.next_attempt_at = now
                 return False
         camera = await db.scalar(select(CameraRecord.name).where(
             CameraRecord.id == alert.camera_id, CameraRecord.tenant_id == alert.tenant_id,

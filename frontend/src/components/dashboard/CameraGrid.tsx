@@ -58,6 +58,43 @@ function status(cam: CameraInfo) {
     ? "Снимок не получен"
     : health[cam.stream_status || ""] || "Нет связи";
 }
+function deskStatus(cam: CameraInfo) {
+  const timer = cam.reception_timer;
+  if (!timer) return null;
+  if (
+    timer.state === "paused" ||
+    cam.stream_status !== "online" ||
+    cam.analysis_active === false ||
+    cam.rules_active === false
+  ) {
+    return { title: "Отсчёт на паузе", note: "Нет свежих проверок. Время без наблюдений не учитывается." };
+  }
+  if (timer.state === "occupied") {
+    return { title: "Сотрудник в кадре", note: "ИИ видит сотрудника у стойки. Отсчёт отсутствия не идёт." };
+  }
+  if (timer.state === "uncertain") {
+    return {
+      title: "Роль человека неясна",
+      note: "ИИ видит человека у стойки. Пока его роль неясна, отсутствие сотрудника не засчитывается.",
+    };
+  }
+  const { observed_sec: seconds, threshold_sec: threshold, samples } = timer;
+  if (![seconds, threshold, samples].every((v) => Number.isFinite(v) && v >= 0)) return null;
+  const count = Math.floor(seconds);
+  const confirmed = timer.state === "confirmed";
+  const reason = confirmed
+    ? "ИИ подтвердил отсутствие сотрудника по снимкам."
+    : seconds < threshold
+      ? "Сотрудника не видно. Для замечания нужен весь интервал без сотрудника."
+      : "Для подтверждения нужны новые проверки.";
+  return {
+    title: confirmed ? "Порог достигнут" : "Идёт отсчёт",
+    note: reason,
+    progress: `${count} из ${threshold} с · проверок ${samples}`,
+    badge: confirmed ? null : `${count}/${threshold} с`,
+  };
+}
+
 // Stream status changes on every retry. It must not move a card under a tap.
 function cameraRank(c: CameraInfo) {
   if (/ресеп[шц]|рецеп[шц]|стойк|reception|resep|front[ -]?desk/i.test(c.name)) return 0;
@@ -104,7 +141,11 @@ function CameraTile({
   const title = cam.name || cam.id;
   const online = cam.stream_status === "online";
   const label = image.failed && online ? (image.src ? "Предыдущий кадр" : "Нет снимка") : status(cam);
-  const problem = cam.last_error || (image.failed && "Не удалось обновить снимок в кабинете.");
+  const desk = deskStatus(cam);
+  const badge = !image.failed && desk?.badge;
+  const problem = cam.last_error?.includes("OPEN000556")
+    ? "OPEN000556 · Hik-Connect не выдал новый снимок. Просмотр видео при этом может работать."
+    : cam.last_error || (image.failed && "Не удалось обновить снимок в кабинете.");
   const diagnosis = !online
     ? "Проверка приостановлена"
     : !cam.analysis_active && ["ready", "zones_only"].includes(cam.analysis_status || "")
@@ -124,7 +165,14 @@ function CameraTile({
         <div className="lensInfo">
           <span className="onlineTag">
             <i className={online && !image.failed ? "ok" : "off"} />
-            <span>{label}</span>
+            {badge ? (
+              <span className="deskTimer" aria-label={`${label} · Стойка · ${desk?.progress}`}>
+                <span>Стойка </span>
+                {badge}
+              </span>
+            ) : (
+              <span>{label}</span>
+            )}
           </span>
           <time dateTime={image.stamp}>{clock(image.stamp, timezone, true)}</time>
         </div>
@@ -161,11 +209,18 @@ function CameraTile({
                 </span>
               )}
             </div>
-            <div className={"notice cameraDiagnosis" + (problem || !online ? " err" : "")}>
+            {desk && (
+              <div className="deskObservation">
+                <strong>Стойка · {desk.title}</strong>
+                {desk.progress && <span>{desk.progress}</span>}
+                <p>{desk.note}</p>
+              </div>
+            )}
+            <div className={"notice cameraDiagnosis" + (!online ? " err" : "")}>
               <strong>{diagnosis}</strong>
               <p>{note}</p>
               {problem && (
-                <p>
+                <p className={online ? "snapshotWarning" : undefined}>
                   {problem.replace(/[.\s]+$/, "")}.{" "}
                   {cam.retry_in_sec ? "Повтор через " + cam.retry_in_sec + " с." : ""}
                 </p>

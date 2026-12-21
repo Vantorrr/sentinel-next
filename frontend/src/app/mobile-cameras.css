@@ -39,6 +39,35 @@
 .cameraInspect .cameraDiagnosis {
   font-variant-numeric: tabular-nums;
 }
+.cameraInspect .snapshotWarning {
+  margin-top: 6px;
+  color: #854d0e;
+}
+.cameraInspect .deskObservation {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.deskObservation span {
+  color: #294db9;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.deskObservation p {
+  width: 100%;
+  color: var(--text-dim);
+}
+.cameraBlock .lens .onlineTag .deskTimer {
+  font-variant-numeric: tabular-nums;
+}
+.cameraBlock .lens .onlineTag .deskTimer span {
+  display: inline;
+}
 @media (max-width: 767px) {
   .cameraBlock.cameraSummary > .cameraWall,
   .cameraBlock.cameraDirectory > .cameraWall {
@@ -155,6 +184,9 @@
   .cameraSummary .lens:not(:first-child) .onlineTag .ok {
     background: var(--green);
     box-shadow: none;
+  }
+  .cameraBlock.cameraSummary .lens:not(:first-child) .onlineTag .deskTimer span {
+    display: none;
   }
   .cameraSummary .lens:not(:first-child) time {
     color: var(--text-dim);

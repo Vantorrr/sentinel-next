@@ -26,6 +26,7 @@ from sentinel.services.llm.redbook import remark_guest_unattended, remark_staff_
 
 PROXIMITY_THRESHOLD_PX = 150
 RECONFIRM_SECONDS = 12  # refresh the open incident, never publish duplicate user alerts
+MAX_RECEPTION_GAP_SECONDS = 30
 GUEST_CODE = "RB-CH3-UNATTENDED"
 EMPTY_CODE = "RB-CH11-RECEPTION-EMPTY"
 GUEST_ZONES = {"entrance", "reception", "waiting"}
@@ -50,6 +51,12 @@ class Observation:
     samples: int = 0
     misses: int = 0
     sent: float | None = None
+
+    def skip_interval(self, seconds: float) -> None:
+        """Preserve observed time and any active incident, require fresh evidence."""
+        if self.since is not None:
+            self.since += seconds
+        self.samples = 0
 
     def observe(self, matched: bool, now: float, threshold: int) -> tuple[bool, bool]:
         if not matched:
@@ -108,7 +115,7 @@ class ZoneTracker:
     """Measure observed conditions in a zone, not the age of a ByteTrack id.
 
     For sparse JPEGs each detection id lives for just one frame. Confirm an
-    arrival twice, a violation three times plus its full wall-clock threshold,
+    arrival twice, a violation three times plus its full observed threshold,
     and a recovery twice. Old intervals cannot span an outage or a closed shift.
     """
 
@@ -138,8 +145,47 @@ class ZoneTracker:
         self._last: float | None = None
         self.last_timer_check: float | None = None
         self.checked_timers: set[str] = set()
+        self._reception_timers: list[dict[str, Any]] = []
         self._zone_states = {zid: ZoneState() for zid in self._zones}
         self._entries: dict[tuple[str, str], float] = {}
+
+    def pause(self) -> None:
+        """Break all observations on an outage, retaining only the configured threshold."""
+        previous = self.reception_timer()
+        self.reset()
+        if previous:
+            self._reception_timers.append(dict(previous, state="paused", observed_sec=0, samples=0))
+
+    def reception_timer(self) -> dict[str, Any] | None:
+        """Return the most advanced enabled reception check, without zone details."""
+        if not self._reception_timers:
+            return None
+        priority = {"paused": -1, "occupied": 0, "uncertain": 1, "counting": 2, "confirmed": 3}
+        return max(self._reception_timers, key=lambda timer: (
+            priority[timer["state"]],
+            timer["observed_sec"] / max(1, timer["threshold_sec"]),
+            timer["samples"],
+        )).copy()
+
+    def _check_gap(self, delta: float, snapshot_gap: bool) -> None:
+        if not self._sparse:
+            if delta > self._max_gap:
+                self.reset()
+            return
+        if delta > MAX_RECEPTION_GAP_SECONDS:
+            self.reset()
+            return
+        large_gap = delta > self._max_gap
+        if not (large_gap or snapshot_gap):
+            return
+        for zid, zone in self._zones.items():
+            absence = self._zone_states[zid].absence
+            if large_gap:
+                # Guest identity, waiting and arrival cannot bridge a long gap.
+                self._zone_states[zid] = ZoneState()
+            if zone.zone_type == "reception" and zone.staff_required:
+                absence.skip_interval(delta)
+                self._zone_states[zid].absence = absence
 
     def _event(self, kind: EventType, zone: ZoneConfig, now: float, **payload: Any) -> SentinelEvent:
         return SentinelEvent(
@@ -152,6 +198,7 @@ class ZoneTracker:
     def update(
         self, tracks: list[Any], known_identities: dict[str, dict[str, Any]],
         *, timestamp_ms: int | None = None, policy: dict | None = None, frame_width: int = 1920,
+        snapshot_gap: bool = False,
     ) -> list[SentinelEvent]:
         now = timestamp_ms / 1000 if timestamp_ms is not None else time.time()
         self.ended = []
@@ -162,12 +209,12 @@ class ZoneTracker:
         if self._last is not None:
             if now <= self._last:
                 return []
-            if now - self._last > self._max_gap:
-                self.reset()
+            self._check_gap(now - self._last, snapshot_gap)
         self._last = now
         rules = policy["rules"] if policy is not None else {}
         self.last_timer_check = None
         self.checked_timers.clear()
+        self._reception_timers.clear()
         events: list[SentinelEvent] = []
         staff = []
         roles = {}
@@ -200,16 +247,33 @@ class ZoneTracker:
                     for t in staff for desk in self._desks
                 )
             absence_rule = rules.get(EMPTY_CODE, {})
-            if zone.staff_required and absence_rule.get("enabled", policy is None):
+            enabled = zone.staff_required and absence_rule.get("enabled", policy is None)
+            if enabled:
                 self.last_timer_check = now
                 if zone.zone_type == "reception":
                     self.checked_timers.add(EMPTY_CODE)
-            absence = (
-                zone.staff_required and absence_rule.get("enabled", policy is None)
-                and not on_duty and not ambiguous
-            )
+            elif zone.zone_type == "reception" and self._sparse:
+                if state.absence.sent is not None:
+                    self.ended.append((zone.id, EMPTY_CODE))
+                state.absence = Observation()
+            absence = enabled and not on_duty and not ambiguous
             limit = absence_rule.get("params_json", {}).get("max_absence_seconds", zone.max_absence_seconds)
             emit, ended = state.absence.observe(absence, now, limit)
+            if enabled and zone.zone_type == "reception":
+                since = state.absence.since
+                observed = int(now - since) if absence and since is not None else 0
+                if on_duty:
+                    status = "occupied"
+                elif ambiguous:
+                    status = "uncertain"
+                elif state.absence.samples >= 3 and observed >= limit:
+                    status = "confirmed"
+                else:
+                    status = "counting"
+                self._reception_timers.append({
+                    "state": status, "observed_sec": observed, "threshold_sec": limit,
+                    "samples": state.absence.samples,
+                })
             if ended:
                 self.ended.append((zone.id, EMPTY_CODE))
             if emit and state.absence.since is not None:

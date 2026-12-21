@@ -635,3 +635,101 @@ async def test_check_delivery_cancelled_if_unlinked_before_processing(tg, monkey
     assert await outbox.deliver_one(tg.api)
     tg.api.call.assert_not_awaited()
     assert (await tg.c.get(BASE + "/logs")).json()["logs"][0]["status"] == "cancelled"
+
+
+async def _stale_card(tg, monkeypatch, *, closed=False):
+    """Advance the clock without sleeping or calling Telegram."""
+    async with tg.sessions.begin() as db:
+        await outbox.queue_incident(db, await db.get(Alert, tg.alert_id))
+        if closed:
+            (await db.get(Tenant, "a")).closed = True
+    when = tg.now + timedelta(seconds=31)
+    clock = SimpleNamespace(now=lambda tz: when)
+    monkeypatch.setattr(outbox, "datetime", clock)
+    assert await outbox.deliver_one(tg.api)
+    tg.api.call.assert_not_awaited()
+    async with tg.sessions() as db:
+        job = (await db.scalars(select(Job))).one()
+        assert job.status == "cancelled" and job.attempts == 1
+        assert (job.last_error == outbox.STALE_CONFIRMATION) is not closed
+    return job.id, clock
+
+
+async def test_stale_first_send_waits_for_new_frame_and_keeps_retry_budget(tg, monkeypatch):
+    job_id, clock = await _stale_card(tg, monkeypatch)
+    now = tg.now + timedelta(seconds=40)
+    clock.now = lambda tz: now
+    async with tg.sessions.begin() as db:
+        row = await db.get(Alert, tg.alert_id)
+        # Replaying the same observation or one captured before cancellation cannot re-arm a card.
+        await outbox.queue_incident(db, row)
+        row.last_seen_at = tg.now + timedelta(seconds=30)
+        await outbox.queue_incident(db, row)
+    assert not await outbox.deliver_one(tg.api)
+    async with tg.sessions.begin() as db:
+        row = await db.get(Alert, tg.alert_id)
+        row.last_seen_at = now
+        await outbox.queue_incident(db, row)
+        await outbox.queue_incident(db, row)
+    assert await outbox.deliver_one(tg.api)
+    assert not await outbox.deliver_one(tg.api)
+    tg.api.call.assert_awaited_once()
+    assert tg.api.call.await_args.kwargs["chat_id"] == "1"
+    async with tg.sessions() as db:
+        job = (await db.scalars(select(Job))).one()
+        assert job.id == job_id and job.status == "sent" and job.message_id == 99
+        assert job.attempts == 2 and not job.last_error
+
+
+@pytest.mark.parametrize("reason", [
+    "quiet_cancel", "closed", "reviewed", "ended", "wrong_chat", "wrong_role",
+    "deleted", "replaced", "attempts", "message_id", "sent_at", "failed",
+])
+async def test_fresh_frame_never_revives_other_cancellations(tg, monkeypatch, reason):
+    job_id, clock = await _stale_card(tg, monkeypatch, closed=reason == "quiet_cancel")
+    now = tg.now + timedelta(seconds=40)
+    clock.now = lambda tz: now
+    async with tg.sessions.begin() as db:
+        job = await db.get(Job, job_id)
+        row = await db.get(Alert, tg.alert_id)
+        target = await db.get(Target, job.target_id)
+        row.last_seen_at = now
+        if reason in ("quiet_cancel", "closed"):
+            (await db.get(Tenant, "a")).closed = reason == "closed"
+        elif reason == "reviewed":
+            row.status = "acknowledged"
+        elif reason == "ended":
+            row.ended_at = now
+        elif reason == "wrong_chat":
+            job.dedupe_key = f"incident:{tg.alert_id}:999"
+        elif reason == "wrong_role":
+            job.kind = "manager"
+        elif reason in ("deleted", "replaced"):
+            await db.delete(target)
+            await db.flush()
+            if reason == "replaced":
+                db.add(Target(tenant_id="a", chat_id="1", role="admin", label="Other"))
+        elif reason == "attempts":
+            job.attempts = outbox.MAX_ATTEMPTS
+        elif reason == "message_id":
+            job.message_id = 123
+        elif reason == "sent_at":
+            job.sent_at = now
+        elif reason == "failed":
+            job.status = "failed"
+        await db.flush()
+        await outbox.queue_incident(db, row)
+    async with tg.sessions() as db:
+        job = await db.get(Job, job_id)
+        assert job.status == ("failed" if reason == "failed" else "cancelled")
+
+
+async def test_capture_failure_is_not_an_offline_diagnosis(tg, monkeypatch):
+    monkeypatch.setattr(EventBus.get(), "_pub", None)
+    await outbox.camera_health("a", "camera", "timeout", "OPEN000556")
+    assert await outbox.deliver_one(tg.api)
+    tg.api.call.assert_awaited_once()
+    call = tg.api.call.await_args.kwargs
+    assert call["chat_id"] == "6"
+    assert "OPEN000556" in call["text"] and "не удалось сделать снимок" in call["text"]
+    assert "Нет связи" not in call["text"] and "не в сети" not in call["text"]

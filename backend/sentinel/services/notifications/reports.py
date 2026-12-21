@@ -59,6 +59,32 @@ def has_checks(cameras: list[dict], now: datetime) -> bool:
     return any(_checked(cam, now) for cam in cameras)
 
 
+def _desk_status(cam: dict, now: datetime) -> str | None:
+    """Report only the observation in the last checked frame, never wall-clock time."""
+    timer = cam.get("reception_timer")
+    if not isinstance(timer, dict):
+        return None
+    state = timer.get("state")
+    if state == "paused" or not _checked(cam, now):
+        return "Стойка · нет свежих проверок, отсчёт на паузе."
+    if state == "occupied":
+        return "Стойка · ИИ видит сотрудника, отсчёт не идёт."
+    if state == "uncertain":
+        return "Стойка · роль человека неясна, отсутствие не засчитывается."
+    if state not in ("counting", "confirmed"):
+        return None
+    seconds, threshold, samples = (timer.get(k) for k in ("observed_sec", "threshold_sec", "samples"))
+    if not all(type(v) in (float, int) and 0 <= v < 1_000_000_000 for v in (seconds, threshold, samples)):
+        return None
+    if state == "confirmed":
+        reason = "ИИ подтвердил отсутствие сотрудника"
+    elif seconds < threshold:
+        reason = "сотрудника не видно, порог ещё не достигнут"
+    else:
+        reason = "для подтверждения нужны новые проверки"
+    return f"Стойка · {reason} · {int(seconds)} из {int(threshold)} с · проверок {int(samples)}."
+
+
 def _camera_lines(
     tenant: Tenant, cameras: list[dict], now: datetime, *, details: bool,
 ) -> list[str]:
@@ -86,6 +112,7 @@ def _camera_lines(
         "starting": "ИИ запускается", "unavailable": "ИИ недоступен", "error": "Ошибка анализа",
     }
     timeouts = 0
+    missing_snapshots = False
     retries = []
     latest = None
     for i, cam in enumerate(cameras):
@@ -108,6 +135,9 @@ def _camera_lines(
                      else "Таймаут снимка")
         elif status == "offline" and cam.get("hik_channel_online") is False:
             label = "Канал офлайн в Hik-Connect"
+        if "OPEN000556" in str(cam.get("last_error")):
+            missing_snapshots = True
+            label += " · OPEN000556"
         delay = cam.get("retry_in_sec")
         if type(delay) is int and delay > 0:
             retries.append(delay)
@@ -120,6 +150,8 @@ def _camera_lines(
             lines.append(f"\n<b>{prefix}</b> · {label}")
             if stamp:
                 lines.append(f"Последний снимок · {stamp.astimezone(zone):%d.%m %H:%M:%S}")
+            if desk := _desk_status(cam, now):
+                lines.append(desk)
     if details and not latest:
         lines.append("Последний снимок · нет данных")
     if details and total > 12:
@@ -129,9 +161,11 @@ def _camera_lines(
                      if latest else "Последний снимок · нет данных")
     if timeouts:
         lines.append("\n⚠️ Регистратор не передал снимок · OPEN000555")
+    if missing_snapshots:
+        lines.append("\nOPEN000556 · Hik-Connect не выдал новый снимок. Просмотр видео может работать.")
     if retries:
         lines.append(f"Ближайший автоматический повтор через {min(retries)} с.")
-    elif timeouts:
+    elif timeouts or missing_snapshots:
         lines.append("Система автоматически повторит запрос снимка.")
     if fresh < total:
         lines.append("На камерах без свежих снимков контроль приостановлен. За сбой штрафов нет.")
@@ -139,7 +173,7 @@ def _camera_lines(
             lines.append("Проверьте изображение на регистраторе и в Hik-Connect.")
         elif any(c.get("stream_status") == "offline" and c.get("hik_channel_online") is False for c in cameras):
             lines.append("Проверьте питание камер и связь с регистратором.")
-        elif not retries:
+        elif not retries and not missing_snapshots:
             lines.append("Проверяем поступление новых кадров автоматически.")
     if active < fresh:
         lines.append("Для камер с кадром без анализа проверьте статус ИИ в кабинете.")
