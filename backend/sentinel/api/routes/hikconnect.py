@@ -75,6 +75,18 @@ def _device_row_openapi(device: HikOpenDevice) -> dict:
     }
 
 
+def _logical_hik_channel(channel: int) -> int:
+    """Map a Hikvision ISAPI stream id to the camera number.
+
+    Camera 1 is stream 101 (main) and 102 (sub). Camera N is N01 / N02.
+    The app-client snapshot path requests ``/ISAPI/Streaming/channels/{channel}/picture``,
+    so 101 is the same picture as imported channel 1.
+    """
+    if channel >= 101 and channel % 100 in (1, 2):
+        return channel // 100
+    return channel
+
+
 async def _require_snapshot_owner(
     serial: str,
     channel: int,
@@ -88,13 +100,15 @@ async def _require_snapshot_owner(
     """
     if tenant.tenant_id == "__all__" or tenant.role == "superadmin":
         return
+    logical = _logical_hik_channel(channel)
     result = await db.execute(
-        select(CameraRecord).where(
-            CameraRecord.ezviz_serial == serial,
-            CameraRecord.ezviz_channel == channel,
-        )
+        select(CameraRecord).where(CameraRecord.ezviz_serial == serial)
     )
-    rows = result.scalars().all()
+    rows = [
+        row
+        for row in result.scalars().all()
+        if _logical_hik_channel(int(row.ezviz_channel or 0)) == logical
+    ]
     if not rows:
         return
     if any(row.tenant_id == tenant.tenant_id for row in rows):
@@ -273,6 +287,7 @@ async def hikconnect_snapshot(
         raise HTTPException(422, "Нужен серийный номер регистратора.")
     if channel < 1:
         raise HTTPException(422, "Номер канала должен быть 1 или больше.")
+    channel = _logical_hik_channel(channel)
     await _require_snapshot_owner(serial, channel, tenant, db)
 
     openapi = get_or_create_hik_openapi_client()

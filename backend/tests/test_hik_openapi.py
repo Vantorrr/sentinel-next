@@ -132,9 +132,15 @@ def _rows_for_serial(rows: list[object], statement: object) -> list[object]:
 
 
 class _Owned:
-    def __init__(self, tenant_id: str, serial: str = "SER") -> None:
+    def __init__(
+        self,
+        tenant_id: str,
+        serial: str = "SER",
+        ezviz_channel: int = 1,
+    ) -> None:
         self.tenant_id = tenant_id
         self.serial = serial
+        self.ezviz_channel = ezviz_channel
 
 
 @pytest.fixture(autouse=True)
@@ -888,6 +894,17 @@ async def test_snapshot_of_another_salon_is_forbidden(monkeypatch: pytest.Monkey
     with pytest.raises(HTTPException) as denied:
         await hik_routes.hikconnect_snapshot("SER", 1, other, owned)
     assert denied.value.status_code == 403
+    # ISAPI 101/102 are camera 1, not a different unassigned channel.
+    for alias in (101, 102):
+        with pytest.raises(HTTPException) as aliased:
+            await hik_routes.hikconnect_snapshot("SER", alias, other, owned)
+        assert aliased.value.status_code == 403
+    shot = await hik_routes.hikconnect_snapshot("SER", 101, owner, owned)
+    assert shot.body == JPEG
+    stored_as_stream = _Rows([_Owned("salon-a", ezviz_channel=101)])
+    with pytest.raises(HTTPException) as stored_alias:
+        await hik_routes.hikconnect_snapshot("SER", 1, other, stored_as_stream)
+    assert stored_alias.value.status_code == 403
 
     # Padding must not skip the row and still capture the trimmed serial.
     seen: list[str] = []
