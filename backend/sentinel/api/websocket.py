@@ -64,6 +64,9 @@ async def events_gateway(
 
     recv_task = asyncio.create_task(recv_filter())
     next_check = time.monotonic() + 10
+    recheck = bool(tenant.telegram_role) or (
+        tenant.role == "superadmin" and tenant.user_id != "superadmin"
+    )
 
     try:
         while True:
@@ -77,7 +80,7 @@ async def events_gateway(
                 continue
 
             # A revoked personal key may still have an open browser tab.
-            if tenant.telegram_role and time.monotonic() >= next_check:
+            if recheck and time.monotonic() >= next_check:
                 try:
                     await _active_context(websocket.query_params.get("token", ""))
                 except HTTPException:

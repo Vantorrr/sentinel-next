@@ -41,6 +41,8 @@ from sentinel.db.base import AsyncSessionLocal
 cfg = get_settings()
 TelegramRole = Literal["owner", "manager", "admin"]
 _PERSONAL_PREFIX = "wa_"
+# A dot cannot occur in a salon key (URL-safe base64).
+_PLATFORM_PREFIX = "wa_net."
 
 _ALGORITHM = "HS256"
 _TOKEN_EXPIRE_HOURS = 72
@@ -69,6 +71,7 @@ class TokenPayload(BaseModel):
     tenant_id: str
     role: str
     tenant_name: str = ""
+    key_version: str | None = None
     exp: datetime | None = None
 
 
@@ -93,6 +96,8 @@ def create_access_token(
     role: str,
     tenant_name: str = "",
     expires_hours: int = _TOKEN_EXPIRE_HOURS,
+    *,
+    key_version: str | None = None,
 ) -> str:
     expire = datetime.now(timezone.utc) + timedelta(hours=expires_hours)
     payload = {
@@ -102,6 +107,8 @@ def create_access_token(
         "tenant_name": tenant_name,
         "exp": expire,
     }
+    if key_version:
+        payload["key_version"] = key_version
     return jwt.encode(payload, cfg.SECRET_KEY, algorithm=_ALGORITHM)
 
 
@@ -138,6 +145,24 @@ async def _personal_login(key: str) -> LoginResponse:
     from sentinel.db.models.tenant import Tenant, User
 
     async with AsyncSessionLocal() as db, db.begin():
+        if key.startswith(_PLATFORM_PREFIX):
+            user = await db.scalar(select(User).where(
+                User.access_key_hash == _key_digest(key), User.role == "superadmin",
+                User.tenant_id.is_(None), User.is_active.is_(True),
+                User.telegram_role.is_(None), User.id != "superadmin",
+            ))
+            if not user:
+                raise HTTPException(401, "Неверный ключ")
+            user.last_login = datetime.now(timezone.utc)
+            return LoginResponse(
+                access_token=create_access_token(
+                    user.id, "__all__", user.role, "Platform", expires_hours=12,
+                    key_version=_key_digest(user.access_key_hash),
+                ),
+                user={"id": user.id, "email": user.email, "name": user.name,
+                      "role": user.role, "tenant_id": "__all__", "tenant_name": "Platform"},
+                expires_in=12 * 3600,
+            )
         row = (await db.execute(
             select(User, Tenant.name)
             .join(Tenant, Tenant.id == User.tenant_id)
@@ -198,6 +223,12 @@ async def _active_context(token: str) -> TenantContext:
         if (not user or not user.is_active or user.role != p.role
                 or (user.tenant_id or "__all__") != p.tenant_id):
             raise HTTPException(401, "Доступ изменён. Войдите заново.")
+        if p.key_version is not None and (
+            p.role != "superadmin" or user.tenant_id is not None or not user.access_key_hash
+            or user.telegram_role is not None
+            or not secrets.compare_digest(p.key_version, _key_digest(user.access_key_hash))
+        ):
+            raise HTTPException(401, "Ключ отозван. Войдите заново.")
         return TenantContext(p.tenant_id, p.role, p.sub, p.tenant_name, user.telegram_role)
 
 
@@ -300,7 +331,10 @@ async def login(req: LoginRequest) -> LoginResponse:
 
     async with AsyncSessionLocal() as session:
         result = await session.execute(
-            select(User).where(User.email == req.email, User.is_active.is_(True), User.access_key_hash.is_(None))
+            select(User).where(
+                User.email == req.email, User.is_active.is_(True),
+                User.access_key_hash.is_(None) | ((User.role == "superadmin") & User.tenant_id.is_(None)),
+            )
         )
         user = result.scalar_one_or_none()
 

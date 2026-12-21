@@ -13,7 +13,7 @@ from sentinel.db.models.person import Alert, NarrativeSummary
 from sentinel.db.models.tenant import Tenant
 from sentinel.services.analytics.redbook_stats import aggregate
 from sentinel.services.analytics.rules import is_open
-from sentinel.services.notifications.cards import STATUS, safe, utc
+from sentinel.services.notifications.cards import observation, review_label, safe, utc
 from sentinel.services.notifications.outbox import FRESH, queue_text
 
 
@@ -162,10 +162,13 @@ async def incidents(db: AsyncSession, tenant: Tenant, history: bool) -> str:
         stmt = stmt.where(Alert.status.in_(("new", "acknowledged")))
     period = "История за 7 дней" if history else "Открытые за 24 часа"
     lines = [f"<b>{safe(tenant.name)}</b> · {period}"]
+    zone = ZoneInfo(tenant.timezone)
     for alert in await db.scalars(stmt.order_by(Alert.created_at.desc()).limit(12)):
-        local = utc(alert.created_at).astimezone(ZoneInfo(tenant.timezone))
-        lines.append(f"\n№{alert.id} · {local:%d.%m %H:%M} · {STATUS.get(alert.status)}\n"
+        local = utc(alert.created_at).astimezone(zone)
+        lines.append(f"\n№{alert.id} · {local:%d.%m %H:%M} · {review_label(alert)}\n"
                      f"{safe(alert.description or alert.type, 130)}")
+        if detail := observation(alert, zone):
+            lines.append(detail)
     if len(lines) == 1:
         lines.append("Замечаний нет")
         if not has_checks(cameras_by_salon().get(tenant.id, []), datetime.now(UTC)):

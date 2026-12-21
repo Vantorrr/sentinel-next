@@ -79,9 +79,11 @@ def test_real_frame_analysis_and_rule_coverage_are_separate(manager: PipelineMan
         assert not manager._public_row(cam)["rules_active"]
         tracker.update([], {}, timestamp_ms=195_000, policy=policy)
         assert manager._public_row(cam)["rules_active"]
+        assert manager._public_row(cam)["entry_reception_checks"] == [GUEST_CODE]
         assert manager._public_row(cam)["last_rule_check_at"] == "1970-01-01T00:03:15+00:00"
         tracker.update([], {}, timestamp_ms=196_000, policy={"open": True, "rules": {}})
         assert not manager._public_row(cam)["rules_active"]
+        assert manager._public_row(cam)["entry_reception_checks"] == []
         tracker.update([], {}, timestamp_ms=197_000, policy=policy)
         tracker.update([], {}, timestamp_ms=198_000, policy={"open": False})
         assert not manager._public_row(cam)["rules_active"]

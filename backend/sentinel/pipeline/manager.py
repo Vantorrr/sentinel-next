@@ -358,6 +358,7 @@ class PipelineManager:
             live and state.analysis_status in {"ready", "zones_only"}
             and state.last_analysis_ms and -5 <= now - state.last_analysis_ms / 1000 <= 30
         )
+        checking = analyzing and checked is not None and -5 <= now - checked <= 30
         return {
             "id": cam.id,
             "name": cam.name,
@@ -374,7 +375,8 @@ class PipelineManager:
             "retry_in_sec": max(0, math.ceil(state.retry_at - time.monotonic())),
             "analysis_status": state.analysis_status,
             "analysis_active": analyzing,
-            "rules_active": analyzing and checked is not None and -5 <= now - checked <= 30,
+            "rules_active": checking,
+            "entry_reception_checks": sorted(tracker.checked_timers) if checking and tracker else [],
             "zones_configured": tracker.active if tracker else None,
             "last_rule_check_at": (
                 datetime.fromtimestamp(checked, UTC).isoformat() if checked is not None else None

@@ -61,14 +61,20 @@ def test_card_caption_and_actions(monkeypatch):
     caption = cards.caption(row, tenant, "Камера & вход")
     assert "&lt;b&gt;" in caption and "Камера &amp; вход" in caption and "&lt;5" in caption
     assert "§ 3.1, с. 11" in caption
-    assert "12:10" in caption and "5 мин" in caption and "Нет сотрудника" in caption
+    assert "12:10" in caption and "После первого сообщения прошло 5 мин" in caption
+    assert "Нет сотрудника" in caption
     assert "Встретить гостя" in caption and "RB-CH3-UNATTENDED" in caption
     rows = cards.controls(row)["inline_keyboard"]
     assert rows[-1][0]["url"] == "https://example.test/?incident=42"
     assert row.id and {b["callback_data"] for r in rows[:-1] for b in r} == {
         "rb:42:ack", "rb:42:fix", "rb:42:fp",
     }
+    row.ended_at = NOW
+    ended = cards.caption(row, tenant, "Камера")
+    assert "С 12:15 ИИ больше не подтверждает нарушение" in ended
+    assert "Ожидает разбора" in ended and "Новое" not in ended and "прошло" not in ended
     row.status = "resolved"
+    assert "Устранено" in cards.caption(row, tenant, "Камера")
     assert cards.controls(row)["inline_keyboard"] == rows[-1:]
 
 
@@ -134,6 +140,7 @@ async def test_personal_key_is_entered_only_in_dashboard(monkeypatch, cmd, linke
     }]]}
     if linked:
         assert "/alerts" in sent["text"]
+        assert "обновляет одну карточку" in sent["text"]
     monkeypatch.setattr(telegram.cfg, "FRONTEND_URL", "http://example.test/")
     await commands.message(api, msg, "DemoBot")
     assert "inline_keyboard" not in api.call.await_args.kwargs["reply_markup"]
@@ -253,6 +260,54 @@ async def test_send_escalate_authorize_and_edit(tg):
     await outbox.deliver_one(tg.api)
     last = tg.api.call.await_args
     assert last.args[0] == "editMessageCaption" and "Ложное срабатывание" in last.kwargs["caption"]
+
+
+async def test_multiple_roles_share_one_card_with_local_escalation_time(tg, monkeypatch):
+    async with tg.sessions.begin() as db:
+        for target_id in (2, 3, 5):
+            (await db.get(Target, target_id)).chat_id = "1"
+        (await db.get(Tenant, "a")).timezone = "Europe/Moscow"
+
+    start = tg.now.replace(hour=9, minute=0) + timedelta(days=1)
+    clock = SimpleNamespace(now=lambda tz: start)
+    monkeypatch.setattr(outbox, "datetime", clock)
+    monkeypatch.setattr(reports, "datetime", clock)
+
+    async def observe(minutes, ended=False):
+        now = start + timedelta(minutes=minutes)
+        clock.now = lambda tz: now
+        async with tg.sessions.begin() as db:
+            row = await db.get(Alert, tg.alert_id)
+            row.created_at = start
+            if not ended:
+                row.last_seen_at = now
+            elif not row.ended_at:
+                row.ended_at = now
+            await outbox.queue_incident(db, row)
+        while await outbox.deliver_one(tg.api):
+            pass
+        return tg.api.call.await_args.kwargs["caption"]
+
+    assert "Эскалация" not in await observe(0)
+    manager = await observe(4)
+    assert "Эскалация · уровень 1 · Управляющий · 12:04" in manager
+    assert "После первого сообщения прошло 4 мин" in manager
+    owner = await observe(15)
+    assert "Эскалация · уровень 2 · Владелец · 12:15" in owner
+    ended = await observe(16, ended=True)
+    assert "Эскалация · уровень 2 · Владелец · 12:15" in ended
+    await observe(17, ended=True)
+    calls = tg.api.call.await_args_list
+    assert [c.args[0] for c in calls] == ["sendPhoto"] + ["editMessageCaption"] * 3
+    assert all(c.kwargs["message_id"] == 99 for c in calls[1:])
+    async with tg.sessions() as db:
+        tenant = await db.get(Tenant, "a")
+        assert len((await db.scalars(select(Job))).all()) == 1
+        for history in (False, True):
+            report = await reports.incidents(db, tenant, history)
+            assert "Ожидает разбора" in report and "Новое" not in report
+            assert "С 12:16 ИИ больше не подтверждает нарушение" in report
+    assert "С 12:16 ИИ больше не подтверждает нарушение" in ended
 
 
 async def test_support_quiet_hours_and_retry(tg, monkeypatch):
@@ -395,6 +450,12 @@ async def test_personal_key_removal_revokes_chat_and_unused_grant(tg, monkeypatc
         if uid == 71:
             assert await commands._report("71", "/summary")
             async with tg.sessions.begin() as db:
+                db.add(Target(tenant_id="a", chat_id="71", role="support", user_id="personal", label="Tech"))
+            own = (await tg.c.get(BASE + "/targets")).json()["targets"]
+            assert {t["role"] for t in own} == {"owner", "support"}
+            assert all(t["chat_id"] == "71" for t in own)
+            assert (await tg.c.post(BASE + "/invites", json={"role": "support"})).status_code == 403
+            async with tg.sessions.begin() as db:
                 await db.delete(await db.get(User, "personal"))
     assert not await commands._report("71", "/summary")
     assert not await commands._report("72", "/summary")
@@ -467,3 +528,110 @@ def test_connected_camera_is_distinct_from_active_redbook_and_offline(monkeypatc
     assert not reports.has_checks(cameras, NOW)
     camera.update(last_rule_check_at=NOW.isoformat())
     assert "Проверка правил · 1 из 3 камер · 12:15:00" in reports.camera_status(tenant, NOW)
+
+
+async def test_manual_delivery_check_queues_one_fixed_message_even_after_hours(tg, monkeypatch):
+    monkeypatch.setattr(telegram, "current", SimpleNamespace(username="DemoBot"))
+    monkeypatch.setattr(outbox, "read_photo", AsyncMock(side_effect=AssertionError))
+    async with tg.sessions.begin() as db:
+        tenant = await db.get(Tenant, "a")
+        tenant.closed = True
+    path = BASE + "/targets/1/test?tenant_id=a"
+    # Neither viewing settings nor issuing a link should send a test.
+    assert (await tg.c.get(BASE + "/targets")).status_code == 200
+    assert (await tg.c.get(BASE + "/logs")).json()["logs"] == []
+    result = await tg.c.post(path, json={"chat_id": "4", "body": "Do not forward", "alert_id": tg.alert_id})
+    assert result.status_code == 202
+    job = result.json()
+    assert job["kind"] == "test" and job["target_id"] == 1 and job["status"] == "pending"
+    assert job["alert_id"] is None and "chat_id" not in job
+    tg.api.call.assert_not_awaited()
+    duplicate = await tg.c.post(path)
+    assert duplicate.status_code == 429 and 0 < int(duplicate.headers["Retry-After"]) <= 60
+    assert await outbox.deliver_one(tg.api)
+    assert not await outbox.deliver_one(tg.api)
+    tg.api.call.assert_awaited_once_with(
+        "sendMessage", chat_id="1", parse_mode="HTML", protect_content=True, text=outbox.TEST_BODY + "\nСалон a · Смена",
+    )
+    outbox.read_photo.assert_not_awaited()
+    logs = (await tg.c.get(BASE + "/logs")).json()["logs"]
+    assert len(logs) == 1 and logs[0]["status"] == "sent" and logs[0]["sent_at"]
+    assert logs[0]["id"] == job["id"] and logs[0]["attempts"] == 1
+    async with tg.sessions() as db:
+        assert (await db.scalars(select(Alert.id))).all() == [tg.alert_id]
+
+
+async def test_check_denies_unauthorized_inactive_and_unavailable_targets(tg, monkeypatch):
+    path = BASE + "/targets/1/test"
+    monkeypatch.setattr(telegram, "current", None)
+    assert (await tg.c.post(path)).status_code == 503
+    monkeypatch.setattr(telegram, "current", SimpleNamespace(username="DemoBot"))
+    assert (await tg.c.post(path + "?tenant_id=b")).status_code == 403
+    assert (await tg.c.post(BASE + "/targets/4/test")).status_code == 404
+    assert (await tg.c.post(BASE + "/targets/5/test")).status_code == 404
+    tg.ctx.role = "viewer"
+    assert (await tg.c.post(path)).status_code == 403
+    tg.ctx.role = "admin"
+    tg.ctx.user_id = "person"
+    tg.ctx.telegram_role = "admin"
+    assert (await tg.c.post(path)).status_code == 404
+    async with tg.sessions.begin() as db:
+        tenant = await db.get(Tenant, "a")
+        tenant.is_active = False
+    tg.ctx.telegram_role = None
+    assert (await tg.c.post(path)).status_code == 404
+    tg.ctx.role = "superadmin"
+    assert (await tg.c.post(BASE + "/targets/5/test?tenant_id=a")).status_code == 404
+    assert not await outbox.deliver_one(tg.api)
+    tg.api.call.assert_not_awaited()
+
+
+async def test_link_receipt_and_delivery_log_visible_only_to_owner(tg, monkeypatch):
+    from sentinel.db.models.tenant import User
+
+    redis = AsyncMock()
+    redis.get.return_value = None
+    monkeypatch.setattr(EventBus.get(), "_pub", redis)
+    monkeypatch.setattr(telegram, "current", SimpleNamespace(username="DemoBot"))
+    tg.ctx.user_id = "personal"
+    tg.ctx.telegram_role = "owner"
+    async with tg.sessions.begin() as db:
+        db.add(User(id="personal", tenant_id="a", name="Test", role="admin",
+                    email="key@example.invalid", password_hash="disabled",
+                    access_key_hash="a" * 64, telegram_role="owner"))
+    issued = (await tg.c.post(BASE + "/invites", json={"role": "owner"})).json()
+    token = issued["url"].split("?start=")[1]
+    reference = issued["invite_id"]
+    assert len(reference) == 64 and token not in reference
+    path = BASE + "/targets?invite_id=" + reference
+    assert (await tg.c.get(path)).json()["connected_target_id"] is None
+    redis.getdel.return_value = redis.set.await_args.args[1]
+    await commands.message(tg.api, {
+        "chat": {"id": 88, "type": "private"}, "from": {"id": 88}, "text": f"/start {token}",
+    }, "DemoBot")
+    key, target_id = redis.set.await_args.args
+    assert key == "tg:linked:" + reference
+    redis.get.return_value = str(target_id)
+    result = (await tg.c.get(path)).json()
+    assert result["connected_target_id"] == target_id == result["targets"][0]["id"]
+    assert len(result["targets"]) == 1
+    assert not await outbox.deliver_one(tg.api)
+    check = BASE + f"/targets/{target_id}/test"
+    assert (await tg.c.post(check)).status_code == 202
+    tg.api.call.side_effect = TelegramError(403)
+    assert await outbox.deliver_one(tg.api)
+    logs = (await tg.c.get(BASE + "/logs")).json()["logs"]
+    assert len(logs) == 1 and logs[0]["status"] == "failed" and logs[0]["last_error"] == "Telegram 403"
+    tg.ctx.user_id = "different"
+    assert (await tg.c.get(path)).json()["connected_target_id"] is None
+    assert (await tg.c.get(BASE + "/logs")).json()["logs"] == []
+    assert (await tg.c.post(check)).status_code == 404
+
+
+async def test_check_delivery_cancelled_if_unlinked_before_processing(tg, monkeypatch):
+    monkeypatch.setattr(telegram, "current", SimpleNamespace(username="DemoBot"))
+    assert (await tg.c.post(BASE + "/targets/1/test")).status_code == 202
+    assert (await tg.c.delete(BASE + "/targets/1")).status_code == 200
+    assert await outbox.deliver_one(tg.api)
+    tg.api.call.assert_not_awaited()
+    assert (await tg.c.get(BASE + "/logs")).json()["logs"][0]["status"] == "cancelled"

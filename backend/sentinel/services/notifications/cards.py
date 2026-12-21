@@ -41,8 +41,24 @@ def elapsed(alert: Alert) -> int:
     return max(0, int((utc(alert.last_seen_at) - utc(alert.created_at)).total_seconds()))
 
 
-def caption(alert: Alert, tenant: Tenant, camera: str) -> str:
-    local = utc(alert.created_at).astimezone(ZoneInfo(tenant.timezone))
+def review_label(alert: Alert) -> str:
+    if alert.ended_at and alert.status == "new":
+        return "Ожидает разбора"
+    return STATUS.get(alert.status, "Проверка")
+
+
+def observation(alert: Alert, zone: ZoneInfo) -> str:
+    if alert.ended_at:
+        end = utc(alert.ended_at).astimezone(zone)
+        return f"С {end:%H:%M} ИИ больше не подтверждает нарушение"
+    if alert.status in ("new", "acknowledged") and elapsed(alert) >= 60:
+        return f"После первого сообщения прошло {elapsed(alert) // 60} мин"
+    return ""
+
+
+def caption(alert: Alert, tenant: Tenant, camera: str, *, escalation_time: str | None = None) -> str:
+    zone = ZoneInfo(tenant.timezone)
+    local = utc(alert.created_at).astimezone(zone)
     lines = [
         f"<b>{SEVERITY.get(alert.severity, 'Замечание')} · №{alert.id}</b>",
         f"{safe(tenant.name, 55)} · {local:%d.%m %H:%M}",
@@ -54,7 +70,7 @@ def caption(alert: Alert, tenant: Tenant, camera: str) -> str:
             lines.append(safe(alert.source_ref, 55))
     if alert.title:
         lines.append(f"\n<b>{safe(alert.title, 65)}</b>")
-    lines.append(safe(alert.description or alert.type, 155))
+    lines.append(safe(alert.description or alert.type, 130))
     if isinstance(alert.vlm_verdict, dict):
         result = alert.vlm_verdict
         verdict = result.get("reason") or result.get("summary") or result.get("verdict")
@@ -62,12 +78,14 @@ def caption(alert: Alert, tenant: Tenant, camera: str) -> str:
             lines.append(f"Проверка AI · {safe(verdict, 75)}")
     if alert.action:
         lines.append(f"\n<b>Что сделать</b>\n{safe(alert.action, 115)}")
-    if alert.ended_at:
-        lines.append("Событие завершилось")
-    elif alert.status in ("new", "acknowledged") and elapsed(alert) >= 60:
-        lines.append(f"Нарушение продолжается {elapsed(alert) // 60} мин")
+    if detail := observation(alert, zone):
+        lines.append(detail)
+    if alert.escalated_level in (1, 2):
+        role = LABELS["manager" if alert.escalated_level == 1 else "owner"]
+        when = f" · {safe(escalation_time, 5)}" if escalation_time else ""
+        lines.append(f"Эскалация · уровень {alert.escalated_level} · {role}{when}")
     actor = alert.resolved_by or alert.acknowledged_by
-    status = STATUS.get(alert.status, "Проверка")
+    status = review_label(alert)
     lines.append(f"<b>{status}</b>" + (f" · {safe(actor, 36)}" if actor else ""))
     return "\n".join(lines)
 

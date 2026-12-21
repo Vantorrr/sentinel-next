@@ -1,6 +1,7 @@
 """Tenant-scoped Telegram administration and authenticated webhook."""
 
 import hmac
+import math
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 
@@ -16,7 +17,10 @@ from sentinel.db.models.notifications import NotificationLog, NotificationTarget
 from sentinel.db.models.tenant import Tenant, User
 from sentinel.services.notifications import telegram
 from sentinel.services.notifications.client import webhook_enabled
-from sentinel.services.notifications.links import INVITE_TTL, make_invite
+from sentinel.services.notifications.links import (
+    INVITE_TTL, connected_target, invite_id as receipt_id, make_invite,
+)
+from sentinel.services.notifications.outbox import TEST_COOLDOWN
 
 router = APIRouter(prefix="/notifications", tags=["notifications"])
 cfg = get_settings()
@@ -39,22 +43,34 @@ class Invite(BaseModel):
     network: bool = False
 
 
-@router.get("/targets")
-async def targets(db: DB, ctx: Auth, tenant_id: str | None = None) -> dict:
+def _visible_targets(ctx: TenantContext, tenant_id: str | None):
     scope = _scope(ctx, tenant_id)
-    stmt = select(NotificationTarget).order_by(NotificationTarget.id)
+    stmt = select(NotificationTarget)
     if scope is not None:
         stmt = stmt.where(NotificationTarget.tenant_id == scope)
     if ctx.telegram_role:
+        # A network operator can explicitly assign several roles to one user.
+        # Only the assigned default role can be used to issue new invitations.
         stmt = stmt.where(NotificationTarget.user_id == ctx.user_id)
+    return stmt
+
+
+@router.get("/targets")
+async def targets(
+    db: DB, ctx: Auth, tenant_id: str | None = None, invite_id: str | None = None,
+) -> dict:
+    stmt = _visible_targets(ctx, tenant_id).order_by(NotificationTarget.id)
+    linked = await connected_target(invite_id)
+    rows = (await db.scalars(stmt)).all()
     bot = telegram.current
     enabled = bool(cfg.TELEGRAM_BOT_TOKEN)
     return {
         "enabled": enabled, "bot_username": bot.username if bot else None,
         "mode": ("webhook" if cfg.TELEGRAM_WEBHOOK_URL else "polling") if enabled else "disabled",
+        "connected_target_id": linked if any(t.id == linked for t in rows) else None,
         "targets": [
             {"id": t.id, "chat_id": t.chat_id, "tenant_id": t.tenant_id, "role": t.role, "label": t.label}
-            for t in await db.scalars(stmt)
+            for t in rows
         ],
     }
 
@@ -89,18 +105,62 @@ async def invite(body: Invite, db: DB, ctx: Auth, tenant_id: str | None = None) 
     except Exception:
         raise HTTPException(503, "Сервис приглашений недоступен") from None
     return {
+        "invite_id": receipt_id(token),
         "url": f"https://t.me/{bot.username}?start={token}",
         "group_url": f"https://t.me/{bot.username}?startgroup={token}",
         "expires_at": datetime.now(UTC) + timedelta(seconds=INVITE_TTL),
     }
 
 
+def _delivery(row: NotificationLog) -> dict:
+    return {
+        "id": row.id, "kind": row.kind, "status": row.status,
+        "attempts": row.attempts, "last_error": row.last_error, "created_at": row.created_at,
+        "target_id": row.target_id, "alert_id": row.alert_id, "sent_at": row.sent_at,
+    }
+
+
+@router.post("/targets/{target_id}/test", status_code=202)
+async def check_delivery(target_id: int, db: DB, ctx: Auth, tenant_id: str | None = None) -> dict:
+    """Only queue a fixed, text-only probe after an explicit request for this binding."""
+    # Serialize simultaneous clicks across workers, even at a minute boundary.
+    target = await db.scalar(_visible_targets(ctx, tenant_id).where(
+        NotificationTarget.id == target_id,
+    ).with_for_update())
+    if not target:
+        raise HTTPException(404, "Получатель не найден")
+    if target.tenant_id is not None:
+        salon = await db.get(Tenant, target.tenant_id)
+        if not salon or not salon.is_active:
+            raise HTTPException(404, "Активный салон не найден")
+    if not cfg.TELEGRAM_BOT_TOKEN or not telegram.current or not telegram.current.username:
+        raise HTTPException(503, "Telegram-бот недоступен. Повторите позже.")
+    now = datetime.now(UTC)
+    previous = await db.scalar(select(NotificationLog).where(
+        NotificationLog.target_id == target.id, NotificationLog.kind == "test",
+    ).order_by(NotificationLog.id.desc()).limit(1))
+    if previous:
+        wait = math.ceil((previous.created_at + TEST_COOLDOWN - now).total_seconds())
+        if wait > 0:
+            raise HTTPException(429, f"Повторите проверку через {wait} с.",
+                                headers={"Retry-After": str(wait)})
+        if previous.status == "pending" and now - previous.created_at < timedelta(minutes=5):
+            raise HTTPException(429, "Проверка уже в очереди. Дождитесь результата.")
+    job = NotificationLog(
+        target_id=target.id, tenant_id=target.tenant_id, kind="test", created_at=now,
+        dedupe_key=f"test:{target.id}:{int(now.timestamp())}",
+    )
+    db.add(job)
+    await db.flush()
+    result = _delivery(job)
+    await db.commit()
+    return result
+
+
 @router.delete("/targets/{target_id}")
 async def remove(target_id: int, db: DB, ctx: Auth, tenant_id: str | None = None) -> dict:
-    scope = _scope(ctx, tenant_id)
-    target = await db.get(NotificationTarget, target_id)
-    if (not target or (scope is not None and target.tenant_id != scope)
-            or (ctx.telegram_role and target.user_id != ctx.user_id)):
+    target = await db.scalar(_visible_targets(ctx, tenant_id).where(NotificationTarget.id == target_id))
+    if not target:
         raise HTTPException(404, "Получатель не найден")
     if target.role == "admin":
         await db.execute(update(Tenant).where(
@@ -118,13 +178,10 @@ async def logs(db: DB, ctx: Auth, tenant_id: str | None = None) -> dict:
     if scope is not None:
         stmt = stmt.where(NotificationLog.tenant_id == scope)
     if ctx.telegram_role:
-        stmt = stmt.join(NotificationTarget).where(NotificationTarget.user_id == ctx.user_id)
-    return {"logs": [
-        {"id": row.id, "kind": row.kind, "status": row.status,
-         "attempts": row.attempts, "last_error": row.last_error, "created_at": row.created_at,
-         "target_id": row.target_id, "alert_id": row.alert_id}
-        for row in await db.scalars(stmt)
-    ]}
+        stmt = stmt.join(NotificationTarget).where(
+            NotificationTarget.user_id == ctx.user_id,
+        )
+    return {"logs": [_delivery(row) for row in await db.scalars(stmt)]}
 
 
 @router.post("/telegram/webhook")

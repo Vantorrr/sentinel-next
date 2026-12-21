@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from loguru import logger
 from sqlalchemy import case, or_, select, update
@@ -18,7 +19,7 @@ from sentinel.db.models.person import Alert
 from sentinel.db.models.tenant import Tenant
 from sentinel.services.analytics.evidence import read_photo
 from sentinel.services.analytics.rules import is_open
-from sentinel.services.notifications.cards import caption, controls, elapsed, safe, utc
+from sentinel.services.notifications.cards import LABELS, caption, controls, elapsed, safe, utc
 from sentinel.services.notifications.client import TelegramAPI, TelegramError
 
 cfg = get_settings()
@@ -26,6 +27,8 @@ MANAGER_AT = 4 * 60
 OWNER_AT = 15 * 60
 FRESH = timedelta(seconds=30)
 MAX_ATTEMPTS = 7
+TEST_COOLDOWN = timedelta(seconds=60)
+TEST_BODY = "✅ <b>Sentinel · Проверка доставки</b>\nБот подключён к этому чату. Отвечать не нужно."
 
 
 def level_due(alert: Alert, now: datetime) -> int | None:
@@ -74,6 +77,7 @@ async def queue_incident(db: AsyncSession, alert: Alert) -> None:
         return
     roles = ["admin", "manager", "owner"][:level + 1]
     targets = await recipients(db, alert.tenant_id, roles)
+    previous_level = alert.escalated_level or 0
     for target in targets:
         tier = roles.index(target.role)
         key = f"incident:{alert.id}:{target.chat_id}"
@@ -82,6 +86,13 @@ async def queue_incident(db: AsyncSession, alert: Alert) -> None:
             target_id=target.id, revision=revision, kind=("incident", "manager", "owner")[tier],
         ).on_conflict_do_nothing(index_elements=["dedupe_key"]))
         alert.escalated_level = max(alert.escalated_level or 0, tier)
+    if (alert.escalated_level or 0) > previous_level:
+        # Incident cards are rendered from Alert. Keep the escalation time in
+        # their job body because subsequent edits overwrite sent_at, including
+        # when several roles share the same chat and there is only one card.
+        tenant = await db.get(Tenant, alert.tenant_id)
+        stamp = now.astimezone(ZoneInfo(tenant.timezone)).strftime("%H:%M")
+        await db.execute(update(Job).where(Job.alert_id == alert.id).values(body=stamp))
 
 
 async def queue_text(
@@ -139,7 +150,15 @@ async def _deliver(db: AsyncSession, api: TelegramAPI, job: Job, now: datetime) 
     if job.tenant_id and (not tenant or not tenant.is_active):
         return False
     fields = {"chat_id": target.chat_id, "parse_mode": "HTML"}
-    if job.alert_id:
+    if job.kind == "test":
+        # An explicit manual connectivity check may be requested outside the shift.
+        # Never use a camera image, an incident, or a request-supplied message.
+        if (job.alert_id is not None or job.tenant_id != target.tenant_id
+                or now - utc(job.created_at) > timedelta(minutes=5)):
+            return False
+        name = safe(tenant.name) if tenant else "Вся сеть"
+        body, photo = f"{TEST_BODY}\n{name} · {LABELS[target.role]}", None
+    elif job.alert_id:
         alert = await db.get(Alert, job.alert_id)
         if not alert or not tenant or tenant.id != alert.tenant_id or target.role == "support":
             return False
@@ -154,7 +173,7 @@ async def _deliver(db: AsyncSession, api: TelegramAPI, job: Job, now: datetime) 
             CameraRecord.id == alert.camera_id, CameraRecord.tenant_id == alert.tenant_id,
         ))
         fields["reply_markup"] = controls(alert)
-        body = caption(alert, tenant, camera or alert.camera_id)
+        body = caption(alert, tenant, camera or alert.camera_id, escalation_time=job.body)
         if job.message_id:
             method, key = ("editMessageCaption", "caption") if job.has_photo else ("editMessageText", "text")
             await api.call(method, message_id=job.message_id, **fields, **{key: body})

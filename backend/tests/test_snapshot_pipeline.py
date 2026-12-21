@@ -307,13 +307,25 @@ async def test_import_scoping_and_no_extra_cloud_request_for_preview(monkeypatch
                 ezviz_serial=serial, ezviz_channel=1,
             ))
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            body = {"device_serial": serial, "channel_no": 1, "tenant_id": salon}
+            registry = "/hikconnect/cameras?include_bindings=true"
+            body = {"device_serial": serial, "channel_no": 1, "tenant_id": salon, "create_only": True}
+            # A legacy app binding on the same recorder must not block OpenAPI.
+            inventory = (await client.get(registry)).json()["cameras"]
+            assert [row["binding"] for row in inventory] == [None, None]
             response = await client.post("/hikconnect/import", json=body)
             assert response.status_code == 200, response.text
             row = response.json()
             assert row["source_type"] == "hikconnect_openapi"
             assert row["tenant_id"] == salon and row["id"].startswith("hc-")
             cid = row["id"]
+            # Prevent overwrites if a second operator saw the same free channel.
+            duplicate = await client.post("/hikconnect/import", json={**body, "name": "Дубликат"})
+            assert duplicate.status_code == 409
+            conflict = await client.post("/hikconnect/import", json={**body, "tenant_id": other})
+            assert conflict.status_code == 409
+            inventory = (await client.get(registry)).json()["cameras"]
+            assert inventory[0]["binding"] == {"tenant_id": salon, "name": "Стойка", "enabled": True}
+            assert inventory[1]["binding"] is None
             async with asyncio.timeout(2):
                 while not manager.latest_snapshot(cid):
                     await asyncio.sleep(0.01)
@@ -322,7 +334,10 @@ async def test_import_scoping_and_no_extra_cloud_request_for_preview(monkeypatch
             principal.tenant_id, principal.role = salon, "admin"
             assert (await client.get(photo)).content == JPEG
             cloud.capture_snapshot.assert_awaited_once()
-            assert len((await client.get("/hikconnect/cameras")).json()["cameras"]) == 1
+            visible = (await client.get("/hikconnect/cameras")).json()["cameras"]
+            assert len(visible) == 1 and visible[0]["channel_no"] == 1 and "binding" not in visible[0]
+            assert (await client.get(registry)).status_code == 403
+            assert (await client.post("/hikconnect/import", json={**body, "channel_no": 2})).status_code == 403
             assert len((await client.get("/hikconnect/devices")).json()["devices"]) == 1
             assert (await client.get("/hikconnect/teams")).status_code == 403
             assert (await client.get(f"/hikconnect/snapshot/{serial}?channel=2")).status_code == 404
@@ -338,6 +353,11 @@ async def test_import_scoping_and_no_extra_cloud_request_for_preview(monkeypatch
             body["tenant_id"] = other
             assert (await client.post("/hikconnect/import", json=body)).status_code == 403
             assert (await client.delete(f"/cameras/{cid}")).status_code == 403
+            principal.role = "viewer"
+            assert (await client.get(registry)).status_code == 403
+            assert (await client.get("/hikconnect/teams")).status_code == 403
+            assert (await client.get("/hikconnect/devices")).json()["devices"] == []
+            assert (await client.post("/hikconnect/import", json=body)).status_code == 403
             cloud.capture_snapshot.assert_awaited_once()
     finally:
         await manager.shutdown()

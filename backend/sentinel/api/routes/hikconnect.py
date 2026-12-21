@@ -66,7 +66,7 @@ def _camera_row_openapi(camera: HikOpenCamera) -> dict:
         "camera_id": camera.id,
         "name": camera.name,
         "channel_no": camera.channel_no,
-        "status": "online" if camera.online else "offline",
+        "status": "unknown" if camera.online is None else ("online" if camera.online else "offline"),
     }
 
 
@@ -94,6 +94,7 @@ class ImportCameraBody(BaseModel):
     location_id: str = Field(default="default", max_length=128)
     poll_interval_sec: int = Field(default=5, ge=3, le=30)
     tenant_id: str | None = None
+    create_only: bool = False  # Bulk imports must not overwrite an existing binding.
     quality: int = 2  # 1=HD 2=SD
 
 
@@ -249,13 +250,38 @@ async def list_hikconnect_devices(
     }
 
 
+async def _attach_bindings(
+    cameras: list[dict], db: AsyncSession, team: str, *, openapi: bool,
+) -> None:
+    """Only for network operators. Disabled assignments also reserve a channel."""
+    serial = CameraRecord.hik_serial if openapi else CameraRecord.ezviz_serial
+    channel = CameraRecord.hik_channel if openapi else CameraRecord.ezviz_channel
+    rows = await db.execute(
+        select(serial, channel, CameraRecord.tenant_id, CameraRecord.name, CameraRecord.enabled)
+        .where(
+            CameraRecord.hik_team == team,
+            CameraRecord.source_type == ("hikconnect_openapi" if openapi else "stream"),
+            serial.is_not(None),
+        )
+    )
+    bindings = {
+        (sn, ch or 1): {"tenant_id": owner, "name": name, "enabled": enabled}
+        for sn, ch, owner, name, enabled in rows
+    }
+    for camera in cameras:
+        camera["binding"] = bindings.get((camera["device_serial"], camera["channel_no"]))
+
+
 @router.get("/cameras")
 async def list_hikconnect_cameras(
     tenant: TenantContext = Depends(get_current_tenant),
     team: str = DEFAULT_TEAM,
     db: AsyncSession = Depends(get_db),
+    include_bindings: bool = False,
 ) -> dict:
     """List cameras. OpenAPI is preferred when an app key and secret are configured."""
+    if include_bindings and tenant.role != "superadmin":
+        raise HTTPException(403, "Реестр подключений доступен только администратору сети")
     openapi = _team_client(team)
     allowed = await _bindings(tenant, db, team, openapi=openapi is not None)
     if allowed == set():
@@ -265,11 +291,11 @@ async def list_hikconnect_cameras(
             cameras = await openapi.list_cameras()
         except HikOpenApiError as exc:
             raise _openapi_http(exc) from exc
-        return {
-            "source": "openapi",
-            "cameras": [_camera_row_openapi(camera) for camera in cameras
-                        if allowed is None or (camera.device_serial, camera.channel_no) in allowed],
-        }
+        rows = [_camera_row_openapi(camera) for camera in cameras
+                if allowed is None or (camera.device_serial, camera.channel_no) in allowed]
+        if include_bindings:
+            await _attach_bindings(rows, db, team, openapi=True)
+        return {"source": "openapi", "cameras": rows}
 
     client = get_hikconnect_client()
     if not client:
@@ -280,19 +306,19 @@ async def list_hikconnect_cameras(
         )
     try:
         cameras = await client.list_all_cameras()
-        return {
-            "source": "app",
-            "cameras": [
-                {
-                    "device_serial": c.device_serial,
-                    "camera_id": c.camera_id,
-                    "name": c.name,
-                    "channel_no": c.channel_no,
-                    "status": "online" if c.signal_status == 1 else "offline",
-                }
-                for c in cameras if allowed is None or (c.device_serial, c.channel_no) in allowed
-            ],
-        }
+        rows = [
+            {
+                "device_serial": c.device_serial,
+                "camera_id": c.camera_id,
+                "name": c.name,
+                "channel_no": c.channel_no,
+                "status": "online" if c.signal_status == 1 else "offline",
+            }
+            for c in cameras if allowed is None or (c.device_serial, c.channel_no) in allowed
+        ]
+        if include_bindings:
+            await _attach_bindings(rows, db, team, openapi=False)
+        return {"source": "app", "cameras": rows}
     except HikConnectError as exc:
         raise HTTPException(400, f"Hik-Connect: {exc.message}") from exc
 
@@ -379,6 +405,8 @@ async def import_hikconnect_camera(
     existing = await db.get(CameraRecord, cam_id)
     if hik_upsert_action(existing.tenant_id if existing else None, owner) == "forbidden":
         raise HTTPException(409, "Канал уже закреплён за другим салоном")
+    if existing is not None and body.create_only:
+        raise HTTPException(409, "Канал уже подключён к этому салону")
     if not existing:
         cameras = (await db.execute(
             select(CameraRecord.id).where(CameraRecord.tenant_id == owner)

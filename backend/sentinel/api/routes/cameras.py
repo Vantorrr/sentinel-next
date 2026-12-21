@@ -65,6 +65,7 @@ class CameraResponse(BaseModel):
     hik_channel_online: bool | None = None
     analysis_active: bool = False
     rules_active: bool = False
+    entry_reception_checks: list[str] = Field(default_factory=list)
     zones_configured: bool | None = None
     last_rule_check_at: str | None = None
     frame_width: int | None = None
