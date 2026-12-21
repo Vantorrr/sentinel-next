@@ -330,3 +330,32 @@ def test_capture_intervals_fit_confirmation_and_freshness_limits():
         with pytest.raises(ValidationError):
             hikconnect.ImportCameraBody(device_serial="T", poll_interval_sec=interval)
     assert hikconnect.ImportCameraBody(device_serial="T").poll_interval_sec == 5
+
+
+def test_single_missed_observation_does_not_restart_reported_absence():
+    reception = ZoneConfig("rec", "Стойка", "reception", POLYGON, staff_required=True)
+    tracker = ZoneTracker("cam", "desk", "tenant", [reception, DESK], poll_interval_sec=5)
+    for sec in range(0, 180, 5):
+        assert not _observe(tracker, sec, [])
+    assert _observe(tracker, 180, [])
+    assert not _observe(tracker, 185, [_person("passing", 20)])
+    assert not tracker.ended
+    assert not _observe(tracker, 190, [])
+    assert not _observe(tracker, 195, [])
+    event, = _observe(tracker, 200, [])
+    assert event.payload["samples"] == 3 and event.payload["absence_minutes"] == 3.3
+    for sec in (205, 210):
+        assert not _observe(tracker, sec, [_person("staff", 20)])
+    assert tracker.ended == [("rec", EMPTY_CODE)]
+    for sec in range(215, 395, 5):
+        assert not _observe(tracker, sec, [])
+    assert _observe(tracker, 395, [])
+
+
+def test_different_guest_after_miss_needs_new_interval():
+    tracker = ZoneTracker("cam", "door", "tenant", [GUEST], poll_interval_sec=5)
+    for sec in (0, 5, 10):
+        _observe(tracker, sec, [_person("guest", 34)])
+    assert not _observe(tracker, 15, [])
+    assert not _observe(tracker, 20, [_person("other", 110)])
+    assert tracker.ended == [("door", GUEST_CODE)]

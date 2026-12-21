@@ -54,8 +54,12 @@ class Observation:
     def observe(self, matched: bool, now: float, threshold: int) -> tuple[bool, bool]:
         if not matched:
             self.samples = 0
-            self.since = None
             self.misses += 1
+            # Before the first alert require an uninterrupted interval. Once
+            # reported, one missed observation must not re-arm a long timer
+            # and outlive the incident's freshness window in PostgreSQL.
+            if self.sent is None or self.misses >= 2:
+                self.since = None
             if self.sent is not None and self.misses >= 2:
                 self.sent = None
                 return False, True
@@ -233,7 +237,7 @@ class ZoneTracker:
                 candidate = waiting[0]
                 person = known_identities.get(str(candidate.track_id), {}).get("person_id")
                 state.last_guest = (candidate.cx, candidate.cy, person)
-            else:
+            elif state.waiting.sent is None or state.waiting.misses:
                 state.last_guest = None
             limit = rule.get("params_json", {}).get("max_wait_seconds", zone.max_wait_seconds)
             emit, ended = state.waiting.observe(bool(waiting), now, limit)
