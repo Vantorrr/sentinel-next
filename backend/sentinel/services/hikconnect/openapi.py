@@ -25,7 +25,8 @@ import hashlib
 import json
 import re
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
@@ -42,6 +43,7 @@ TOKEN_PATH = "/api/hccgw/platform/v1/token/get"
 DEVICES_PATH = "/api/hccgw/resource/v1/devices/get"
 CAMERAS_PATH = "/api/hccgw/resource/v1/areas/cameras/get"
 CAPTURE_PATH = "/api/hccgw/resource/v1/device/capturePic"
+RECORDER_TURN_SECONDS = 2.5
 
 TOKEN_EXPIRED_CODES = frozenset({"OPEN000006", "OPEN000007"})
 DEVICE_TIMEOUT_CODE = "OPEN000555"
@@ -197,8 +199,8 @@ class HikOpenApiClient:
         self._inventory_until = 0.0
         self._inventory: dict[tuple[str, int], bool | None] = {}
         self._budget = budget or RequestBudget()
-        # A recorder services all of its channels. Never start overlapping
-        # capture commands for it, even when a manual request races a poll.
+        # A recorder services all its channels. Stagger the capture commands
+        # without letting one 30-second timeout starve the other channels.
         # Do not keep arbitrary serials supplied to the API in a permanent map.
         self._captures: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
@@ -300,13 +302,11 @@ class HikOpenApiClient:
                 "Snapshot needs a device serial and a channel number of 1 or greater.",
             )
 
-        turn = self._captures.setdefault(serial.upper(), asyncio.Lock())
-        async with turn:
-            response = await self._request(
-                "POST",
-                CAPTURE_PATH,
-                {"deviceSerial": serial, "channelNo": int(channel_no)},
-            )
+        response = await self._request(
+            "POST",
+            CAPTURE_PATH,
+            {"deviceSerial": serial, "channelNo": int(channel_no)},
+        )
         # The signed JPEG is hosted separately. A slow download should never
         # hold the recorder queue, nor should it use another capture slot.
         return await self._snapshot_from_response(response, serial, int(channel_no))
@@ -370,6 +370,35 @@ class HikOpenApiClient:
 
     # ── HTTP ─────────────────────────────────────────────────────────────────
 
+    @asynccontextmanager
+    async def _command_slot(self, path: str, body: dict[str, Any]) -> AsyncIterator[None]:
+        if path != CAPTURE_PATH:
+            await self._budget.acquire()
+            yield
+            return
+
+        turn = self._captures.setdefault(body["deviceSerial"].upper(), asyncio.Lock())
+        await turn.acquire()
+        held = True
+
+        def finish_turn() -> None:
+            nonlocal held
+            if held:  # A late response must never release the next channel's turn.
+                held = False
+                turn.release()
+
+        alarm = None
+        try:
+            await self._budget.acquire()
+            # Start the clock only when the command can actually leave the
+            # process. Keep awaiting the original request even after handoff.
+            alarm = asyncio.get_running_loop().call_later(RECORDER_TURN_SECONDS, finish_turn)
+            yield
+        finally:
+            if alarm is not None:
+                alarm.cancel()
+            finish_turn()
+
     async def _request(
         self,
         method: str,
@@ -379,14 +408,14 @@ class HikOpenApiClient:
         allow_auth_retry: bool = True,
     ) -> httpx.Response:
         await self._ensure_token()
-        await self._budget.acquire()
-        url = f"{self._base_url}{path}"
-        headers = {
-            "Content-Type": "application/json",
-            "Token": self._access_token,
-        }
         try:
-            response = await self._http.request(method, url, json=body, headers=headers)
+            async with self._command_slot(path, body):
+                url = f"{self._base_url}{path}"
+                headers = {
+                    "Content-Type": "application/json",
+                    "Token": self._access_token,
+                }
+                response = await self._http.request(method, url, json=body, headers=headers)
         except httpx.HTTPError as exc:
             raise HikOpenApiError(
                 "NETWORK",

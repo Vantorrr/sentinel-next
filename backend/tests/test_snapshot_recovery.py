@@ -13,6 +13,7 @@ import pytest
 from sentinel.pipeline import camera
 from sentinel.pipeline.camera import CameraConfig, CameraReader, CameraStatus
 from sentinel.services.ai.zone_tracker import ZoneConfig, ZoneTracker
+from sentinel.services.hikconnect import openapi
 from sentinel.services.hikconnect.openapi import (
     HikOpenApiClient,
     HikOpenApiEncryptedError,
@@ -115,24 +116,25 @@ async def test_capture_failure_retries_without_waiting_half_a_minute(monkeypatch
 
 
 async def test_recorder_commands_queue_independently_of_other_devices_and_downloads():
-    client = HikOpenApiClient("key", "secret", http=AsyncMock())
+    client = HikOpenApiClient("key", "secret", http=AsyncMock(), budget=AsyncMock())
+    client._ensure_token = AsyncMock()
     started, release, download = asyncio.Event(), asyncio.Event(), asyncio.Event()
     commands = []
 
-    async def command(method, path, body):
-        serial, channel = body["deviceSerial"], body["channelNo"]
+    async def command(method, url, *, json, headers):
+        serial, channel = json["deviceSerial"], json["channelNo"]
         commands.append((serial, channel))
         if serial == "NVR" and channel == 1:
             started.set()
             await release.wait()
-        return {}
+        return SimpleNamespace(content=JPEG)
 
     async def jpeg(response, serial, channel):
         if serial == "NVR" and channel == 1:
             await download.wait()
         return JPEG
 
-    client._request = command
+    client._http.request.side_effect = command
     client._snapshot_from_response = jpeg
     async with asyncio.timeout(2), asyncio.TaskGroup() as group:
         first = group.create_task(client.capture_snapshot("NVR", 1))
@@ -147,6 +149,40 @@ async def test_recorder_commands_queue_independently_of_other_devices_and_downlo
         assert not first.done()
         download.set()
         assert await first == JPEG
+    assert client._budget.acquire.await_count == 3
+
+
+async def test_slow_channel_hands_off_without_cancelling_or_releasing_next_turn(monkeypatch):
+    client = HikOpenApiClient("key", "secret", http=AsyncMock(), budget=AsyncMock())
+    client._ensure_token = AsyncMock()
+    monkeypatch.setattr(openapi, "RECORDER_TURN_SECONDS", 0.02)
+    started = [asyncio.Event() for _ in range(3)]
+    release = [asyncio.Event() for _ in range(3)]
+
+    async def command(method, url, *, json, headers):
+        i = json["channelNo"] - 1
+        started[i].set()
+        await release[i].wait()
+        return SimpleNamespace(content=JPEG)
+
+    client._http.request.side_effect = command
+    async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+        first = group.create_task(client.capture_snapshot("NVR", 1))
+        await started[0].wait()
+        monkeypatch.setattr(openapi, "RECORDER_TURN_SECONDS", 10)
+        second = group.create_task(client.capture_snapshot("NVR", 2))
+        await started[1].wait()
+        assert not first.done()
+        third = group.create_task(client.capture_snapshot("NVR", 3))
+        release[0].set()
+        assert await first == JPEG
+        await asyncio.sleep(0)
+        assert not started[2].is_set()
+        second.cancel()
+        await started[2].wait()
+        release[2].set()
+        assert await third == JPEG
+    assert client._budget.acquire.await_count == 3
 
 
 async def test_first_frame_after_two_misses_is_an_initial_connection(monkeypatch):
