@@ -1,10 +1,10 @@
-const BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000/api/v1";
+export const BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000/api/v1";
 const AUTH_BASE = process.env.NEXT_PUBLIC_API_URL?.replace("/api/v1", "") ?? "http://localhost:8000";
-const API_KEY = process.env.NEXT_PUBLIC_API_KEY ?? "";
+const API_KEY = "";
 
 // ── Auth headers ────────────────────────────────────────────────────────────
 
-function authHeaders(): HeadersInit {
+export function authHeaders(): HeadersInit {
   const h: Record<string, string> = { "Content-Type": "application/json" };
   const token = typeof window !== "undefined"
     ? localStorage.getItem("sentinel_token") ?? API_KEY
@@ -15,7 +15,7 @@ function authHeaders(): HeadersInit {
   return h;
 }
 
-async function req<T>(path: string, opts?: RequestInit): Promise<T> {
+export async function req<T>(path: string, opts?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
     headers: authHeaders(),
     ...opts,
@@ -27,6 +27,7 @@ async function req<T>(path: string, opts?: RequestInit): Promise<T> {
     throw new Error("Unauthorized");
   }
   if (!res.ok) throw new Error(`API error ${res.status}: ${await res.text()}`);
+  if (res.status === 204) return undefined as T;
   return res.json() as Promise<T>;
 }
 
@@ -141,6 +142,7 @@ async function adminReq<T>(path: string, opts?: RequestInit): Promise<T> {
     throw new Error("Access denied");
   }
   if (!res.ok) throw new Error(`Admin API error ${res.status}`);
+  if (res.status === 204) return undefined as T;
   return res.json() as Promise<T>;
 }
 
@@ -224,7 +226,7 @@ export const hikconnectApi = {
     }),
   listCameras: () =>
     req<{ cameras: HikCamera[] }>("/hikconnect/cameras"),
-  importCamera: (body: { device_serial: string; channel_no?: number; name?: string; location_id?: string; quality?: number }) =>
+  importCamera: (body: { device_serial: string; channel_no?: number; name?: string; location_id?: string; quality?: number; tenant_id?: string; hik_team?: string; poll_interval_sec?: number }) =>
     req<Camera>("/hikconnect/import", { method: "POST", body: JSON.stringify(body) }),
   refreshStream: (cameraId: string) =>
     req<{ refreshed: string; url: string }>(`/hikconnect/refresh/${cameraId}`, { method: "POST" }),
@@ -296,16 +298,6 @@ export const zonesApi = {
     ),
 };
 
-// ── Telegram ────────────────────────────────────────────────────
-
-export const tenantApi = {
-  setTelegramChat: (tenantId: string, chatId: string) =>
-    adminReq<{ updated: string }>("/admin/telegram", {
-      method: "PUT",
-      body: JSON.stringify({ tenant_id: tenantId, telegram_chat_id: chatId }),
-    }),
-};
-
 // ── Analytics ───────────────────────────────────────────────────────────────
 
 export interface RedBookRemarksResponse {
@@ -343,6 +335,18 @@ export const chatApi = {
 // ── Types ───────────────────────────────────────────────────────────────────
 
 export interface Camera {
+  tenant_id?: string;
+  source_type?: string;
+  hik_serial?: string;
+  hik_team?: string;
+  frame_width?: number;
+  frame_height?: number;
+  analysis_status?: string;
+  hik_channel?: number;
+  last_frame_at?: string;
+  poll_interval_sec?: number;
+  retry_in_sec?: number;
+  sample?: number;
   id: string;
   name: string;
   url: string;
@@ -389,6 +393,7 @@ export function cameraHasFrame(cam: { running: boolean; stream_status?: string }
 }
 
 export interface AddCameraBody {
+  tenant_id?:string;
   id: string;
   url: string;
   name?: string;

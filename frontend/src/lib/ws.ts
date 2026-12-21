@@ -13,7 +13,7 @@ let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
 function getWsUrl(): string {
   const token = typeof window !== "undefined"
-    ? localStorage.getItem("sentinel_token") ?? process.env.NEXT_PUBLIC_API_KEY ?? ""
+    ? localStorage.getItem("sentinel_token") ?? ""
     : "";
   if (token) {
     const sep = WS_URL.includes("?") ? "&" : "?";
@@ -111,7 +111,8 @@ export function connectEventStream() {
 
 export function disconnectEventStream() {
   if (reconnectTimer) clearTimeout(reconnectTimer);
-  ws?.close();
+  if(ws){ws.onclose=null;ws.close()}
+  useSentinelStore.getState().setWsConnected(false)
   ws = null;
 }
 

@@ -29,3 +29,4 @@ data/evidence/
 data/snapshots/
 .playwright-cli/
 *.pt
+.local/

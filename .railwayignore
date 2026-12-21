@@ -8,3 +8,4 @@
 **/logs
 **/data
 .playwright-cli
+.local
