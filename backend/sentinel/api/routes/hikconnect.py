@@ -75,19 +75,6 @@ def _device_row_openapi(device: HikOpenDevice) -> dict:
     }
 
 
-def _logical_hik_channel(channel: int) -> int:
-    """Map a Hikvision ISAPI stream id to the camera number.
-
-    The id is ``camera * 100 + stream``. Camera 1 is 101 (main), 102 (sub),
-    and 103 (third). Any other stream suffix is the same camera. The app-client
-    snapshot path requests ``/ISAPI/Streaming/channels/{channel}/picture``, so
-    103 is the same picture as imported channel 1.
-    """
-    if channel >= 101 and channel % 100 != 0:
-        return channel // 100
-    return channel
-
-
 async def _require_snapshot_owner(
     serial: str,
     channel: int,
@@ -96,19 +83,21 @@ async def _require_snapshot_owner(
 ) -> None:
     """Block a live frame of a channel another salon already imported.
 
-    A channel with no camera row is not assigned yet. Listing that cloud
-    account is already available to any signed-in tenant, so the preview is too.
+    ``ezviz_channel`` and OpenAPI ``channelNo`` are camera numbers, not ISAPI
+    stream ids. Channel 104 stays camera 104. A channel with no camera row is
+    not assigned yet, so the preview stays available to anyone who can list
+    the shared Hik account. The ISAPI fallback refuses a raw stream id, so
+    requesting 103 cannot fetch camera 1.
     """
     if tenant.tenant_id == "__all__" or tenant.role == "superadmin":
         return
-    logical = _logical_hik_channel(channel)
     result = await db.execute(
         select(CameraRecord).where(CameraRecord.ezviz_serial == serial)
     )
     rows = [
         row
         for row in result.scalars().all()
-        if _logical_hik_channel(int(row.ezviz_channel or 0)) == logical
+        if int(row.ezviz_channel or 0) == channel
     ]
     if not rows:
         return
@@ -288,7 +277,6 @@ async def hikconnect_snapshot(
         raise HTTPException(422, "Нужен серийный номер регистратора.")
     if channel < 1:
         raise HTTPException(422, "Номер канала должен быть 1 или больше.")
-    channel = _logical_hik_channel(channel)
     await _require_snapshot_owner(serial, channel, tenant, db)
 
     openapi = get_or_create_hik_openapi_client()

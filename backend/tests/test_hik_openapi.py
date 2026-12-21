@@ -894,25 +894,21 @@ async def test_snapshot_of_another_salon_is_forbidden(monkeypatch: pytest.Monkey
     with pytest.raises(HTTPException) as denied:
         await hik_routes.hikconnect_snapshot("SER", 1, other, owned)
     assert denied.value.status_code == 403
-    # 101/102/103 and any other stream suffix are camera 1.
-    for alias in (101, 102, 103, 199):
-        with pytest.raises(HTTPException) as aliased:
-            await hik_routes.hikconnect_snapshot("SER", alias, other, owned)
-        assert aliased.value.status_code == 403
-    shot = await hik_routes.hikconnect_snapshot("SER", 103, owner, owned)
-    assert shot.body == JPEG
-    stored_as_stream = _Rows([_Owned("salon-a", ezviz_channel=101)])
-    with pytest.raises(HTTPException) as stored_alias:
-        await hik_routes.hikconnect_snapshot("SER", 1, other, stored_as_stream)
-    assert stored_alias.value.status_code == 403
+    # Channel 103 is its own camera. Owning it does not grant camera 1.
+    separate = _Rows([
+        _Owned("salon-a", ezviz_channel=1),
+        _Owned("salon-b", ezviz_channel=103),
+    ])
+    with pytest.raises(HTTPException) as not_owner:
+        await hik_routes.hikconnect_snapshot("SER", 1, other, separate)
+    assert not_owner.value.status_code == 403
 
     # Padding must not skip the row and still capture the trimmed serial.
-    seen: list[str] = []
+    seen: list[tuple[str, int]] = []
 
     class OpenApi:
         async def capture_snapshot(self, serial: str, channel_no: int) -> bytes:
-            seen.append(serial)
-            assert channel_no == 1
+            seen.append((serial, channel_no))
             return JPEG
 
     monkeypatch.setattr(hik_routes, "get_or_create_hik_openapi_client", lambda: OpenApi())
@@ -922,7 +918,11 @@ async def test_snapshot_of_another_salon_is_forbidden(monkeypatch: pytest.Monkey
     assert seen == []
     shot = await hik_routes.hikconnect_snapshot(" SER ", 1, owner, owned)
     assert shot.body == JPEG
-    assert seen == ["SER"]
+    assert seen == [("SER", 1)]
+    # 104 is a camera number, not an alias of camera 1.
+    shot = await hik_routes.hikconnect_snapshot("SER", 104, other, owned)
+    assert shot.body == JPEG
+    assert seen[-1] == ("SER", 104)
 
 
 @pytest.mark.asyncio
