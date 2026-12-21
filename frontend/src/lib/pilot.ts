@@ -26,6 +26,7 @@ export type Plan = { timezone: string; closed: boolean; schedule: Record<string,
 export type Stats = {
   score: number;
   total: number;
+  remarks?: Remark[];
   critical: number;
   avg_response_seconds: number | null;
   precision: Record<string, number | null>;

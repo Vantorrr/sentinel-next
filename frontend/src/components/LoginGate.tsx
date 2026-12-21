@@ -3,6 +3,7 @@
 import { useEffect, useState, type ReactNode, type FormEvent } from "react";
 import { authApi, req, type UserInfo } from "@/lib/api";
 import { ArrowRight, KeyRound, Mail, Send, CheckCircle2 } from "lucide-react";
+import { SalonMark } from "./SalonMark";
 
 export function Brand() {
   return (
@@ -200,27 +201,5 @@ function ConnectTelegram({ user, done }: { user: UserInfo; done: () => void }) {
       </section>
       <SalonMark />
     </main>
-  );
-}
-
-function SalonMark() {
-  return (
-    <div className="salonMark" aria-hidden="true">
-      <svg viewBox="-320 -320 640 640" fill="none" stroke="white" strokeWidth="1.15">
-        {Array.from({ length: 8 }, (_, i) => (
-          <g key={i} transform={`rotate(${i * 45})`}>
-            {Array.from({ length: 19 }, (_, j) => (
-              <path
-                key={j}
-                strokeOpacity={0.28 + j * 0.022}
-                transform={`rotate(${j * 0.68}) scale(${1 - j * 0.028})`}
-                d="M0 0 C-30 -54 -120 -126 0 -276 C120 -126 30 -54 0 0Z"
-              />
-            ))}
-          </g>
-        ))}
-      </svg>
-      <strong>Вай Тай</strong>
-    </div>
   );
 }

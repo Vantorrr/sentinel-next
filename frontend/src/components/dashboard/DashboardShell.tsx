@@ -19,6 +19,7 @@ import { useSentinelStore } from "@/lib/store";
 import { MobileTabs, Sidebar, type Tab, nav } from "./Sidebar";
 import { CameraGrid } from "./CameraGrid";
 import { Metrics, Remarks, Review, Report } from "./OverviewPanel";
+import { ScoreDetails } from "./ScoreDetails";
 import { Settings } from "./Settings";
 import { EventFeed } from "./EventFeed";
 import { ChatDrawer } from "./ChatDrawer";
@@ -436,6 +437,10 @@ export function DashboardShell() {
                     )}
                   </>
                 )}
+                {tab === "book" && salon && stats &&
+                  (stats.total > 0 || (day === today && cams.some((cam) => cam.rules_active))) && (
+                    <ScoreDetails stats={stats} day={day} onReview={() => go("alerts")} />
+                  )}
                 {(tab === "book" || tab === "schedule" || tab === "notifications") && (
                   <Settings
                     tab={tab}

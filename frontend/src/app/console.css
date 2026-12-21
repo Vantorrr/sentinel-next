@@ -955,6 +955,8 @@ dialog::backdrop,
   margin-bottom: 8px;
 }
 .salonMark {
+  --signature-size: clamp(28px, 2.4vw, 48px);
+  container-type: size;
   border-radius: 24px;
   position: relative;
   display: flex;
@@ -963,22 +965,15 @@ dialog::backdrop,
   overflow: hidden;
   color: white;
   background:
-    radial-gradient(ellipse at 82% 98%, #a188fa 0%, transparent 55%),
-    radial-gradient(ellipse at -5% 5%, #51b7f9, transparent 58%),
-    linear-gradient(145deg, #2445ce, #3558e7 65%, #5656cc);
-}
-.salonMark svg {
-  width: 105%;
-  max-height: 88%;
-  position: absolute;
-  top: 45%;
-  transform: translateY(-50%);
+    radial-gradient(ellipse at 90% 106%, #b59aff, transparent 58%),
+    radial-gradient(ellipse at -6% -3%, #63d1ff, transparent 60%),
+    linear-gradient(145deg, #2357d8, #2546cb 52%, #6961e6);
 }
 .salonMark strong {
   position: absolute;
   bottom: 8%;
   font:
-    600 clamp(28px, 2.4vw, 48px)/1.15 "Manrope Variable",
+    600 var(--signature-size)/1.15 "Manrope Variable",
     sans-serif;
   letter-spacing: -0.04em;
 }

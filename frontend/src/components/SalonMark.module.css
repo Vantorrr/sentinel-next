@@ -1,0 +1,168 @@
+.defs {
+  position: absolute;
+}
+
+.focus {
+  position: absolute;
+  width: min(86%, 75cqh, calc(86cqh - 2.1 * var(--signature-size)));
+  aspect-ratio: 1;
+  top: min(45%, calc(50% - 1.25 * var(--signature-size)));
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.focus::before,
+.focus::after {
+  content: "";
+  position: absolute;
+  inset: -18%;
+  background: radial-gradient(closest-side, #88cdffac, #6476ff42 52%, transparent 90%);
+}
+
+.focus::after {
+  inset: 30%;
+  background: radial-gradient(closest-side, white 1%, #ddffff93 9%, #82caff38 42%, transparent 90%);
+}
+
+.scene,
+.flower,
+.inner,
+.outer,
+.spoke {
+  position: absolute;
+  inset: 0;
+  transform-style: preserve-3d;
+}
+
+.scene {
+  perspective: max(900px, 144cqh);
+}
+
+.flower {
+  transition: transform 540ms cubic-bezier(.21, .75, .24, 1);
+}
+
+.light {
+  position: absolute;
+  inset: 12%;
+  background: radial-gradient(closest-side, #cdfbff52, #85edff22 45%, transparent);
+  opacity: 0;
+  transition: opacity .42s, transform .65s cubic-bezier(.21, .75, .24, 1);
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  :global(.salonMark):hover .light {
+    opacity: 1;
+  }
+}
+
+.outer {
+  --open: -11deg;
+  --twist: -16deg;
+}
+
+.inner {
+  --open: -35deg;
+  --twist: 18deg;
+  inset: 17%;
+  transform: rotateZ(22.5deg);
+}
+
+.petal {
+  position: absolute;
+  height: 50%;
+  aspect-ratio: 220 / 280;
+  width: auto;
+  left: 50%;
+  top: 0;
+  transform-origin: 50% 100%;
+  transform: translateX(-50%) rotateX(var(--open)) rotateY(var(--twist));
+  overflow: visible;
+}
+
+.name {
+  pointer-events: none;
+  text-shadow: 0 3px 22px #2745c555;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .scene {
+    animation: focus 1.65s backwards;
+  }
+  .inner {
+    animation: unfurl 1.86s cubic-bezier(.25, .6, .28, 1) backwards;
+  }
+  .petal {
+    animation: bloom 1.45s cubic-bezier(.2, .77, .22, 1) backwards;
+  }
+  .focus::before {
+    animation: illuminate 2.2s ease-out backwards;
+  }
+  .focus::after {
+    animation: flash 1.8s ease-out backwards;
+  }
+  .name {
+    animation: appear .84s .6s cubic-bezier(.2, .7, .23, 1) backwards;
+  }
+}
+
+@keyframes unfurl {
+  from { transform: rotateZ(68deg); }
+  to { transform: rotateZ(22.5deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .flower {
+    transform: none !important;
+  }
+}
+
+@keyframes focus {
+  0% {
+    opacity: 0;
+    filter: blur(15px);
+    transform: rotateZ(-24deg) scale(.7);
+  }
+  45% {
+    opacity: 1;
+    filter: blur(2px);
+  }
+  78%, 100% {
+    opacity: 1;
+    filter: none;
+    transform: none;
+  }
+}
+
+@keyframes bloom {
+  0% {
+    opacity: 0;
+    transform: translateX(-50%) rotateX(-83deg) rotateY(-49deg) scale(.64);
+  }
+  38% {
+    opacity: 1;
+  }
+  74% {
+    transform: translateX(-50%) rotateX(calc(var(--open) + 3deg)) rotateY(calc(var(--twist) + 4deg)) scale(1.015);
+  }
+  100% {
+    transform: translateX(-50%) rotateX(var(--open)) rotateY(var(--twist)) scale(1);
+  }
+}
+
+@keyframes illuminate {
+  from { opacity: 0; transform: scale(.2); }
+  52% { opacity: 1; transform: scale(1.18); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes flash {
+  from { opacity: 0; transform: scale(.15); }
+  50% { opacity: 1; transform: scale(1.7); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes appear {
+  from { opacity: 0; filter: blur(8px); transform: translateY(14px); }
+  to { opacity: 1; filter: none; transform: none; }
+}
