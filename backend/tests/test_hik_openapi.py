@@ -90,6 +90,59 @@ def _body(request: httpx.Request) -> dict:
     return json.loads(request.content.decode())
 
 
+class _Rows:
+    """Stand-in for the scalar result of a snapshot ownership query."""
+
+    def __init__(self, rows: list[object]) -> None:
+        self._rows = rows
+        self._visible = list(rows)
+
+    async def execute(self, statement: object) -> _Rows:
+        self._visible = _rows_for_serial(self._rows, statement)
+        return self
+
+    def scalars(self) -> _Rows:
+        return self
+
+    def all(self) -> list[object]:
+        return self._visible
+
+
+def _rows_for_serial(rows: list[object], statement: object) -> list[object]:
+    """Keep rows whose serial equals the bound lookup, when the row has one."""
+    serial = ""
+    compile_sql = getattr(statement, "compile", None)
+    if compile_sql is not None:
+        try:
+            params = compile_sql().params
+        except Exception:
+            params = {}
+        for value in params.values():
+            if isinstance(value, str):
+                serial = value
+                break
+    if not serial:
+        return rows
+    matched: list[object] = []
+    for row in rows:
+        owned = getattr(row, "serial", None)
+        if owned is None or owned == serial:
+            matched.append(row)
+    return matched
+
+
+class _Owned:
+    def __init__(
+        self,
+        tenant_id: str,
+        serial: str = "SER",
+        ezviz_channel: int = 1,
+    ) -> None:
+        self.tenant_id = tenant_id
+        self.serial = serial
+        self.ezviz_channel = ezviz_channel
+
+
 @pytest.fixture(autouse=True)
 def _reset_singleton():
     bind_hik_openapi_client(None)
@@ -720,23 +773,23 @@ async def test_routes_prefer_openapi_and_map_snapshot_errors(monkeypatch: pytest
         "status": "offline",
     }
 
-    shot = await hik_routes.hikconnect_snapshot("AAA", 2, tenant)
+    shot = await hik_routes.hikconnect_snapshot("AAA", 2, tenant, _Rows([]))
     assert shot.body == JPEG
     assert shot.media_type == "image/jpeg"
     assert shot.headers["cache-control"] == "no-store"
 
     with pytest.raises(HTTPException) as timed:
-        await hik_routes.hikconnect_snapshot("timeout", 1, tenant)
+        await hik_routes.hikconnect_snapshot("timeout", 1, tenant, _Rows([]))
     assert timed.value.status_code == 504
     assert "OPEN000555" in timed.value.detail
 
     with pytest.raises(HTTPException) as encrypted:
-        await hik_routes.hikconnect_snapshot("enc", 1, tenant)
+        await hik_routes.hikconnect_snapshot("enc", 1, tenant, _Rows([]))
     assert encrypted.value.status_code == 422
     assert "hike" in encrypted.value.detail
 
     with pytest.raises(HTTPException) as rejected:
-        await hik_routes.hikconnect_snapshot("bad", 1, tenant)
+        await hik_routes.hikconnect_snapshot("bad", 1, tenant, _Rows([]))
     assert rejected.value.status_code == 502
 
     with pytest.raises(HTTPException) as channel:
@@ -770,9 +823,15 @@ async def test_routes_fall_back_to_app_client_without_openapi_keys(monkeypatch: 
         async def get_devices(self):
             return [AppDevice()]
 
-        async def get_snapshot_jpeg(self, serial: str, channel: int) -> bytes:
-            assert serial == "SER"
+        async def get_snapshot_jpeg(self, serial: str, channel: int) -> bytes | None:
             assert channel == 1
+            if serial == "hike":
+                return HIKE
+            if serial == "gif":
+                return b"GIF89a-not-a-jpeg"
+            if serial == "empty":
+                return None
+            assert serial == "SER"
             return JPEG
 
     monkeypatch.setattr(hik_routes, "get_hikconnect_client", lambda: AppClient())
@@ -785,14 +844,143 @@ async def test_routes_fall_back_to_app_client_without_openapi_keys(monkeypatch: 
     assert devices["source"] == "app"
     assert devices["devices"][0]["serial"] == "SER"
 
-    shot = await hik_routes.hikconnect_snapshot("SER", 1, tenant)
+    shot = await hik_routes.hikconnect_snapshot("SER", 1, tenant, _Rows([]))
     assert shot.body == JPEG
+
+    with pytest.raises(HTTPException) as encrypted:
+        await hik_routes.hikconnect_snapshot("hike", 1, tenant, _Rows([]))
+    assert encrypted.value.status_code == 422
+    assert "hike" in encrypted.value.detail
+
+    with pytest.raises(HTTPException) as not_jpeg:
+        await hik_routes.hikconnect_snapshot("gif", 1, tenant, _Rows([]))
+    assert not_jpeg.value.status_code == 502
+
+    with pytest.raises(HTTPException) as empty:
+        await hik_routes.hikconnect_snapshot("empty", 1, tenant, _Rows([]))
+    assert empty.value.status_code == 502
 
     monkeypatch.setattr(hik_routes, "get_hikconnect_client", lambda: None)
     with pytest.raises(HTTPException) as missing:
         await hik_routes.list_hikconnect_cameras(tenant)
     assert missing.value.status_code == 400
     assert "HIK_APP_KEY" in missing.value.detail
+
+
+@pytest.mark.asyncio
+async def test_snapshot_of_another_salon_is_forbidden(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(hik_routes, "get_or_create_hik_openapi_client", lambda: None)
+
+    class AppClient:
+        async def get_snapshot_jpeg(self, serial: str, channel: int) -> bytes:
+            assert serial == "SER"
+            assert channel == 1
+            return JPEG
+
+    monkeypatch.setattr(hik_routes, "get_hikconnect_client", lambda: AppClient())
+    owned = _Rows([_Owned("salon-a")])
+    owner = TenantContext(tenant_id="salon-a", role="viewer")
+    other = TenantContext(tenant_id="salon-b", role="admin")
+    superadmin = TenantContext(tenant_id="__all__", role="superadmin")
+
+    shot = await hik_routes.hikconnect_snapshot("SER", 1, owner, owned)
+    assert shot.body == JPEG
+    shot = await hik_routes.hikconnect_snapshot("SER", 1, superadmin, owned)
+    assert shot.body == JPEG
+    # Not imported yet: same visibility as the cloud device list.
+    shot = await hik_routes.hikconnect_snapshot("SER", 1, other, _Rows([]))
+    assert shot.body == JPEG
+
+    with pytest.raises(HTTPException) as denied:
+        await hik_routes.hikconnect_snapshot("SER", 1, other, owned)
+    assert denied.value.status_code == 403
+    # Channel 103 is its own camera. Owning it does not grant camera 1.
+    separate = _Rows([
+        _Owned("salon-a", ezviz_channel=1),
+        _Owned("salon-b", ezviz_channel=103),
+    ])
+    with pytest.raises(HTTPException) as not_owner:
+        await hik_routes.hikconnect_snapshot("SER", 1, other, separate)
+    assert not_owner.value.status_code == 403
+
+    # Padding must not skip the row and still capture the trimmed serial.
+    seen: list[tuple[str, int]] = []
+
+    class OpenApi:
+        async def capture_snapshot(self, serial: str, channel_no: int) -> bytes:
+            seen.append((serial, channel_no))
+            return JPEG
+
+    monkeypatch.setattr(hik_routes, "get_or_create_hik_openapi_client", lambda: OpenApi())
+    with pytest.raises(HTTPException) as padded:
+        await hik_routes.hikconnect_snapshot(" SER ", 1, other, owned)
+    assert padded.value.status_code == 403
+    assert seen == []
+    shot = await hik_routes.hikconnect_snapshot(" SER ", 1, owner, owned)
+    assert shot.body == JPEG
+    assert seen == [("SER", 1)]
+    # 104 is a camera number, not an alias of camera 1.
+    shot = await hik_routes.hikconnect_snapshot("SER", 104, other, owned)
+    assert shot.body == JPEG
+    assert seen[-1] == ("SER", 104)
+
+
+@pytest.mark.asyncio
+async def test_isapi_snapshot_skips_raw_stream_id_of_another_camera():
+    """Channel 103 is camera 1 stream 3. Do not also request that raw id for camera 103."""
+    from sentinel.services.hikconnect.client import HikConnectClient
+
+    client = HikConnectClient("user@example.com", "password", "ru")
+    seen: list[str] = []
+
+    class _Response:
+        headers = {"content-type": "application/json"}
+        content = b'{"error":1}'
+
+        def json(self) -> dict[str, int]:
+            return {"error": 1}
+
+    async def isapi(
+        serial: str,
+        api_data: str,
+        channel: int = 1,
+        api_key: str = "100044",
+    ) -> _Response:
+        assert serial == "SER"
+        assert channel == 103
+        seen.append(api_data)
+        return _Response()
+
+    client.isapi = isapi  # type: ignore[method-assign]
+    assert await client.get_snapshot_jpeg("SER", 103) is None
+    assert any(path.endswith("/channels/10301/picture") for path in seen)
+    assert not any(path.endswith("/channels/103/picture") for path in seen)
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_stale_rejection_does_not_drop_a_replacement_token():
+    calls = {"token": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/token/get"):
+            calls["token"] += 1
+            return _json(_token_body(f"tok-{calls['token']}", area=""))
+        if request.headers["Token"] == "tok-1":
+            return _json({"errorCode": "OPEN000006", "errorMsg": "Token expired."})
+        return _json({"errorCode": "0", "data": {"device": [], "totalCount": 0}})
+
+    client, http = _client(handler)
+    try:
+        assert await client.list_devices() == []
+        assert calls["token"] == 2
+        assert client.access_token == "tok-2"
+        await client._drop_rejected_token("tok-1")
+        assert client.access_token == "tok-2"
+        await client.list_devices()
+        assert calls["token"] == 2
+    finally:
+        await http.aclose()
 
 
 @pytest.mark.asyncio

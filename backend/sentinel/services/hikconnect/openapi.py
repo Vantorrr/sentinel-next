@@ -245,9 +245,16 @@ class HikOpenApiClient:
                 return
             await self._fetch_token()
 
-    def _invalidate_token(self) -> None:
-        self._access_token = ""
-        self._expire_at = None
+    async def _drop_rejected_token(self, used_token: str) -> None:
+        """Forget ``used_token`` only while it is still the cached one.
+
+        A concurrent call may already have stored a replacement. Clearing that
+        replacement would discard a valid token and force another login.
+        """
+        async with self._lock:
+            if self._access_token == used_token:
+                self._access_token = ""
+                self._expire_at = None
 
     async def _fetch_token(self) -> None:
         url = f"{self._base_url}{TOKEN_PATH}"
@@ -297,10 +304,11 @@ class HikOpenApiClient:
         allow_auth_retry: bool = True,
     ) -> httpx.Response:
         await self._ensure_token()
+        used_token = self._access_token
         url = f"{self._base_url}{path}"
         headers = {
             "Content-Type": "application/json",
-            "Token": self._access_token,
+            "Token": used_token,
         }
         try:
             response = await self._http.request(method, url, json=body, headers=headers)
@@ -319,7 +327,7 @@ class HikOpenApiClient:
             code = _error_code(payload)
             if allow_auth_retry and code in TOKEN_EXPIRED_CODES:
                 logger.info("Hik OpenAPI token rejected ({}), refreshing", code)
-                self._invalidate_token()
+                await self._drop_rejected_token(used_token)
                 await self._ensure_token()
                 return await self._request(method, path, body, allow_auth_retry=False)
             if response.status_code >= 400 or (code and code != "0"):
