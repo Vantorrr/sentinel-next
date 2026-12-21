@@ -95,20 +95,46 @@ class _Rows:
 
     def __init__(self, rows: list[object]) -> None:
         self._rows = rows
+        self._visible = list(rows)
 
-    async def execute(self, _statement: object) -> _Rows:
+    async def execute(self, statement: object) -> _Rows:
+        self._visible = _rows_for_serial(self._rows, statement)
         return self
 
     def scalars(self) -> _Rows:
         return self
 
     def all(self) -> list[object]:
-        return self._rows
+        return self._visible
+
+
+def _rows_for_serial(rows: list[object], statement: object) -> list[object]:
+    """Keep rows whose serial equals the bound lookup, when the row has one."""
+    serial = ""
+    compile_sql = getattr(statement, "compile", None)
+    if compile_sql is not None:
+        try:
+            params = compile_sql().params
+        except Exception:
+            params = {}
+        for value in params.values():
+            if isinstance(value, str):
+                serial = value
+                break
+    if not serial:
+        return rows
+    matched: list[object] = []
+    for row in rows:
+        owned = getattr(row, "serial", None)
+        if owned is None or owned == serial:
+            matched.append(row)
+    return matched
 
 
 class _Owned:
-    def __init__(self, tenant_id: str) -> None:
+    def __init__(self, tenant_id: str, serial: str = "SER") -> None:
         self.tenant_id = tenant_id
+        self.serial = serial
 
 
 @pytest.fixture(autouse=True)
@@ -862,6 +888,24 @@ async def test_snapshot_of_another_salon_is_forbidden(monkeypatch: pytest.Monkey
     with pytest.raises(HTTPException) as denied:
         await hik_routes.hikconnect_snapshot("SER", 1, other, owned)
     assert denied.value.status_code == 403
+
+    # Padding must not skip the row and still capture the trimmed serial.
+    seen: list[str] = []
+
+    class OpenApi:
+        async def capture_snapshot(self, serial: str, channel_no: int) -> bytes:
+            seen.append(serial)
+            assert channel_no == 1
+            return JPEG
+
+    monkeypatch.setattr(hik_routes, "get_or_create_hik_openapi_client", lambda: OpenApi())
+    with pytest.raises(HTTPException) as padded:
+        await hik_routes.hikconnect_snapshot(" SER ", 1, other, owned)
+    assert padded.value.status_code == 403
+    assert seen == []
+    shot = await hik_routes.hikconnect_snapshot(" SER ", 1, owner, owned)
+    assert shot.body == JPEG
+    assert seen == ["SER"]
 
 
 @pytest.mark.asyncio

@@ -266,6 +266,11 @@ async def hikconnect_snapshot(
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     """Live JPEG from an NVR channel. OpenAPI when configured, else the app ISAPI proxy."""
+    # Capture strips the serial. The ownership lookup must use that same value,
+    # or " SER " misses the camera row and still returns the other salon's frame.
+    serial = (serial or "").strip()
+    if not serial:
+        raise HTTPException(422, "Нужен серийный номер регистратора.")
     if channel < 1:
         raise HTTPException(422, "Номер канала должен быть 1 или больше.")
     await _require_snapshot_owner(serial, channel, tenant, db)
