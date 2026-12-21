@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 from loguru import logger
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.core.auth import TenantContext, get_current_tenant, require_superadmin
@@ -32,6 +33,9 @@ from sentinel.services.hikconnect.client import (
     init_hikconnect,
 )
 from sentinel.services.hikconnect.openapi import (
+    ENCRYPTED_MESSAGE,
+    HIKE_MAGIC,
+    JPEG_MAGIC,
     HikOpenApiEncryptedError,
     HikOpenApiError,
     HikOpenApiTimeoutError,
@@ -69,6 +73,46 @@ def _device_row_openapi(device: HikOpenDevice) -> dict:
         "version": device.version,
         "status": "online" if device.online else "offline",
     }
+
+
+async def _require_snapshot_owner(
+    serial: str,
+    channel: int,
+    tenant: TenantContext,
+    db: AsyncSession,
+) -> None:
+    """Block a live frame of a channel another salon already imported.
+
+    A channel with no camera row is not assigned yet. Listing that cloud
+    account is already available to any signed-in tenant, so the preview is too.
+    """
+    if tenant.tenant_id == "__all__" or tenant.role == "superadmin":
+        return
+    result = await db.execute(
+        select(CameraRecord).where(
+            CameraRecord.ezviz_serial == serial,
+            CameraRecord.ezviz_channel == channel,
+        )
+    )
+    rows = result.scalars().all()
+    if not rows:
+        return
+    if any(row.tenant_id == tenant.tenant_id for row in rows):
+        return
+    raise HTTPException(403, "Нет доступа")
+
+
+def _jpeg_or_http(body: bytes | None) -> bytes:
+    """Accept only a real JPEG. ``hike`` means the NVR encrypted the stream."""
+    if body and body.startswith(HIKE_MAGIC):
+        raise HTTPException(422, ENCRYPTED_MESSAGE)
+    if not body or not body.startswith(JPEG_MAGIC):
+        raise HTTPException(
+            502,
+            "Снимок не получен. Облако вернуло не JPEG. "
+            "Если на регистраторе включено шифрование потока, отключите его и повторите.",
+        )
+    return body
 
 
 class HikConnectLogin(BaseModel):
@@ -218,11 +262,13 @@ async def list_hikconnect_cameras(
 async def hikconnect_snapshot(
     serial: str,
     channel: int = 1,
-    _: TenantContext = Depends(get_current_tenant),
+    tenant: TenantContext = Depends(get_current_tenant),
+    db: AsyncSession = Depends(get_db),
 ) -> Response:
     """Live JPEG from an NVR channel. OpenAPI when configured, else the app ISAPI proxy."""
     if channel < 1:
         raise HTTPException(422, "Номер канала должен быть 1 или больше.")
+    await _require_snapshot_owner(serial, channel, tenant, db)
 
     openapi = get_or_create_hik_openapi_client()
     if openapi is not None:
@@ -244,14 +290,9 @@ async def hikconnect_snapshot(
             "или войдите через админ-панель (email + пароль от приложения).",
         )
     try:
-        jpeg = await client.get_snapshot_jpeg(serial, channel)
+        jpeg = _jpeg_or_http(await client.get_snapshot_jpeg(serial, channel))
     except HikConnectError as exc:
         raise HTTPException(400, f"Hik-Connect: {exc.message}") from exc
-    if not jpeg:
-        raise HTTPException(
-            502,
-            "Снимок не получен. Облако не вернуло JPEG для этого канала.",
-        )
     return Response(
         content=jpeg,
         media_type="image/jpeg",
