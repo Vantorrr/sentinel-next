@@ -10,7 +10,7 @@ Production-grade, event-driven AI system for salons and retail: analyzes live vi
 
 [Подключение салона и приёмка](docs/PILOT.md) · [Камеры и квоты](docs/HIK_SNAPSHOT_PILOT.md) · [Красная книга](docs/RED_BOOK_AI.md) · [Telegram](docs/TELEGRAM_PILOT.md)
 
-Hik-Connect OpenAPI cameras use scheduled JPEG captures, YOLO and elapsed time in calibrated zones. Continuous streams can use ByteTrack. Run one backend process for this pilot. Mount persistent storage at `/app/data/evidence` and apply migrations through revision 009.
+Hik-Connect OpenAPI cameras use scheduled JPEG captures, YOLO and elapsed time in calibrated zones. Continuous streams can use ByteTrack. Run one backend process for this pilot. Mount persistent storage at `/app/data/evidence` and apply migrations through revision 010.
 
 ## Architecture
 

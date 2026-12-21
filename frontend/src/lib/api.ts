@@ -33,7 +33,10 @@ export async function req<T>(path: string, opts?: RequestInit): Promise<T> {
 
 // ── User info ───────────────────────────────────────────────────────────────
 
+export type TelegramRole = "owner" | "manager" | "admin";
+
 export interface UserInfo {
+  telegram_role?: TelegramRole;
   id: string;
   email: string;
   name: string;
@@ -119,7 +122,7 @@ export interface TenantDetail extends TenantSummary {
   contact_email?: string;
   contact_phone?: string;
   address?: string;
-  users: { id: string; email: string; name: string; role: string; is_active: boolean }[];
+  users: { id: string; email: string; name: string; role: string; is_active: boolean; telegram_role?: TelegramRole }[];
   agents: { id: string; agent_name: string; hostname: string; status: string; cameras_count: number; last_heartbeat?: string }[];
 }
 
@@ -169,6 +172,11 @@ export const adminApi = {
     }),
   deleteTenant: (id: string) =>
     adminReq<{ deleted: string }>(`/admin/tenants/${id}`, { method: "DELETE" }),
+  issueKey: (tenantId: string, name: string, telegram_role: TelegramRole) =>
+    adminReq<{ id: string; access_key: string; name: string; telegram_role: TelegramRole }>(
+      `/admin/tenants/${tenantId}/access-keys`,
+      { method: "POST", body: JSON.stringify({name, telegram_role}) },
+    ),
   deleteUser: (tenantId: string, userId: string) =>
     adminReq<{ deleted: string }>(`/admin/tenants/${tenantId}/users/${userId}`, { method: "DELETE" }),
 };

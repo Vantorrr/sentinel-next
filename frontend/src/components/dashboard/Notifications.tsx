@@ -18,7 +18,7 @@ import {
   UsersRound,
 } from "lucide-react";
 import toast from "react-hot-toast";
-import { errorMessage, req } from "@/lib/api";
+import { authApi, errorMessage, req } from "@/lib/api";
 import type { Salon } from "@/lib/pilot";
 
 type Props = {
@@ -312,7 +312,8 @@ function TelegramSettings({ scope, demo, superuser, salons, choose }: Props) {
   const [error, setError] = useState("");
   const [rev, refresh] = useState(0);
   const [network, setNetwork] = useState(false);
-  const [role, setRole] = useState<Role>("admin");
+  const assigned = demo ? undefined : authApi.getUser()?.telegram_role;
+  const [role, setRole] = useState<Role>(assigned || "admin");
   const [invite, setInvite] = useState<Invite>();
   const [busy, setBusy] = useState(false);
   const salonId = new URLSearchParams(scope).get("tenant_id");
@@ -320,8 +321,8 @@ function TelegramSettings({ scope, demo, superuser, salons, choose }: Props) {
   const suffix = scope ? "?" + scope : "";
   const showPicker = superuser;
   const canInvite = Boolean((scope && salon) || network);
-  const roleKeys = (Object.keys(roles) as Role[]).filter(
-    (key) => !network || key === "owner" || key === "support",
+  const roleKeys = (Object.keys(roles) as Role[]).filter((key) =>
+    assigned ? key === assigned : !network || key === "owner" || key === "support",
   );
 
   useEffect(() => {

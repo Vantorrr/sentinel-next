@@ -1,7 +1,14 @@
 "use client";
 
 import { useState, useEffect, useCallback, type FormEvent } from "react";
-import { adminApi, hikconnectApi, type TenantSummary, type TenantDetail, type GlobalStats } from "@/lib/api";
+import {
+  adminApi,
+  hikconnectApi,
+  type TenantSummary,
+  type TenantDetail,
+  type TelegramRole,
+  type GlobalStats,
+} from "@/lib/api";
 import { AlertTriangle, ChevronDown, Cloud, Copy, Key, Plus, Send, Trash2, X } from "lucide-react";
 import * as Dialog from "@radix-ui/react-dialog";
 
@@ -238,7 +245,15 @@ function TenantDetailDialog({
   };
 
   const handleDeleteUser = async (userId: string) => {
-    if (!confirm("Удалить доступ пользователя к этому салону?")) return;
+    const user = tenant.users.find((x) => x.id === userId);
+    if (
+      !confirm(
+        user?.telegram_role
+          ? `Отозвать доступ «${user.name}» к салону «${tenant.name}» и отключить чаты, привязанные через этот ключ?`
+          : "Удалить доступ пользователя к этому салону?",
+      )
+    )
+      return;
     await adminApi.deleteUser(tenant.id, userId);
     onRefresh();
   };
@@ -266,11 +281,11 @@ function TenantDetailDialog({
             </Dialog.Close>
           </div>
 
-          {/* API Key */}
-          <div className="glass-card-sm p-3">
-            <div className="text-xs mb-1" style={{ color: "var(--text-muted)" }}>
-              API Key
-            </div>
+          {tenant.slug !== "legacy" && tenant.is_active && <PersonalKey tenant={tenant} finish={onRefresh} />}
+          <details className="glass-card-sm p-3">
+            <summary className="cursor-pointer text-xs text-slate-500">
+              Технический ключ салона для интеграций
+            </summary>
             <div className="flex items-center gap-2 flex-wrap">
               <code className="flex-1 font-mono text-sm break-all min-w-0" style={{ color: "var(--accent)" }}>
                 {visible ? tenant.api_key : "••••••••••••••••"}
@@ -295,7 +310,7 @@ function TenantDetailDialog({
                 Заменить
               </button>
             </div>
-          </div>
+          </details>
 
           {/* Telegram Setup */}
           <div className="actions">
@@ -424,20 +439,20 @@ function TenantDetailDialog({
                   key={u.id}
                   className="flex items-center gap-3 glass-card-sm p-2.5 text-xs flex-wrap sm:flex-nowrap"
                 >
-                  <span className="truncate">{u.email}</span>
+                  <span className="truncate">{u.telegram_role ? u.name : u.email}</span>
                   <span className="hidden sm:inline" style={{ color: "var(--text-muted)" }}>
-                    {u.name}
+                    {u.telegram_role ? "Личный ключ" : u.name}
                   </span>
                   <span className="rounded-lg px-2 py-0.5 text-[10px] uppercase font-mono glass-card-sm">
-                    {u.role}
+                    {u.telegram_role ? roleLabels[u.telegram_role] : u.role}
                   </span>
                   <button
                     onClick={() => handleDeleteUser(u.id)}
                     className="ml-auto p-1 rounded-lg hover:bg-[rgba(255,59,92,0.1)] transition-colors shrink-0"
                     style={{ color: "var(--text-muted)" }}
-                    title="Удалить пользователя"
+                    title={u.telegram_role ? "Отозвать ключ" : "Удалить пользователя"}
                   >
-                    <Trash2 size={12} />
+                    {u.telegram_role ? "Отозвать ключ" : <Trash2 size={12} />}
                   </button>
                 </div>
               ))}
@@ -706,8 +721,8 @@ function SetupGuide() {
         <div className="text-[11px] leading-relaxed space-y-4 pt-2" style={{ color: "var(--text-dim)" }}>
           <ol className="list-decimal ml-4 space-y-2 text-sm">
             <li>
-              Создайте отдельный салон для владельца. В карточке добавьте пользователя с ролью администратора
-              салона.
+              Создайте салон или откройте его карточку. Нажмите «Выдать личный ключ», введите имя и выберите
+              роль для уведомлений. Передайте ключ владельцу лично.
             </li>
             <li>
               Выберите камеры, регистратор и каналы. После первого снимка отметьте зоны входа, ресепшена и
@@ -715,8 +730,8 @@ function SetupGuide() {
             </li>
             <li>Укажите местное время смены и перерывы. Проверьте пороги в «Красной книге».</li>
             <li>
-              В «Уведомлениях» создайте приглашение в Telegram для каждой роли. Ключ салона в чат не
-              отправляйте.
+              Владелец входит по своему ключу и нажимает «Подключить Telegram». Для группы смены создайте
+              отдельное приглашение в «Уведомлениях».
             </li>
           </ol>
           <details>
@@ -809,5 +824,119 @@ function HikConnectSetup() {
         </div>
       )}
     </div>
+  );
+}
+
+const roleLabels = { owner: "Владелец", manager: "Управляющий", admin: "Смена" };
+function PersonalKey({ tenant, finish }: { tenant: TenantDetail; finish: () => void }) {
+  const [name, setName] = useState(""),
+    [role, setRole] = useState<TelegramRole>("owner");
+  const [open, setOpen] = useState(false),
+    [busy, setBusy] = useState(false);
+  const [key, setKey] = useState(""),
+    [err, setErr] = useState(""),
+    [copied, setCopied] = useState(false);
+  async function create(e: FormEvent) {
+    e.preventDefault();
+    if (busy || key || !name.trim()) return;
+    setBusy(true);
+    setErr("");
+    try {
+      const data = await adminApi.issueKey(tenant.id, name.trim(), role);
+      setKey(data.access_key);
+    } catch {
+      setErr("Не удалось получить ключ. Проверьте список пользователей перед повторной выдачей.");
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(key);
+      setCopied(true);
+      setErr("");
+    } catch {
+      setErr("Выделите ключ в поле и скопируйте вручную.");
+    }
+  }
+  if (!open)
+    return (
+      <button className="cta" onClick={() => setOpen(true)}>
+        <Key size={16} />
+        Выдать личный ключ
+      </button>
+    );
+  return (
+    <form className="form rounded-2xl bg-blue-50 p-4 text-sm" onSubmit={create}>
+      <strong className="flex items-center gap-2">
+        <Key size={16} />
+        {key ? "Ключ готов" : "Личный доступ"} · {tenant.name}
+      </strong>
+      {key ? (
+        <>
+          <p>
+            {name} · {roleLabels[role]}. Ключ виден только сейчас. Передайте его лично получателю.
+          </p>
+          <label>
+            Личный ключ
+            <input readOnly className="font-mono" value={key} onFocus={(e) => e.target.select()} />
+          </label>
+          <p className="muted">
+            Для входа откройте{" "}
+            <a className="link" href="/?key" target="_blank" rel="noreferrer">
+              {location.host}/?key
+            </a>
+            , вставьте ключ и выберите «Подключить Telegram».
+          </p>
+          <div className="actions">
+            <button type="button" className="cta" onClick={copy}>
+              <Copy size={15} />
+              {copied ? "Скопировано" : "Скопировать ключ"}
+            </button>
+            <button type="button" className="outlineBtn" onClick={finish}>
+              Готово
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <label>
+            Кому выдаёте ключ
+            <input
+              required
+              maxLength={128}
+              placeholder="Имя получателя"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+            />
+          </label>
+          <label>
+            Уведомления Telegram
+            <select value={role} onChange={(e) => setRole(e.target.value as TelegramRole)}>
+              <option value="owner">Владелец · через 15 минут и итоги дня</option>
+              <option value="manager">Управляющий · через 4 минуты и итоги дня</option>
+              <option value="admin">Смена · сразу</option>
+            </select>
+          </label>
+          <p className="muted">
+            Все три варианта дают права администратора только этого салона. Для подписки без входа в кабинет
+            используйте приглашение в разделе «Telegram».
+          </p>
+          <div className="actions">
+            <button type="submit" className="cta" disabled={busy || !name.trim()}>
+              {busy ? "Выпуск…" : "Создать ключ"}
+            </button>
+            <button type="button" className="outlineBtn" disabled={busy} onClick={() => setOpen(false)}>
+              Отмена
+            </button>
+          </div>
+        </>
+      )}
+      {err && (
+        <p role="alert" className="err">
+          {err}
+        </p>
+      )}
+    </form>
   );
 }

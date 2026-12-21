@@ -205,7 +205,11 @@ export function Sidebar({ active, go, salons, salon, choose, close, open, demo, 
                     ? "Суперадмин"
                     : user?.role === "viewer"
                       ? "Наблюдатель"
-                      : "Управляющий"}
+                      : user?.telegram_role === "owner"
+                        ? "Владелец"
+                        : user?.telegram_role === "admin"
+                          ? "Смена"
+                          : "Управляющий"}
               </small>
             </span>
             <LogOut size={17} />
