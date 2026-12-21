@@ -14,7 +14,7 @@ from sentinel.core.auth import TenantContext, get_current_tenant
 from sentinel.db.base import get_db
 from sentinel.db.models.camera import CameraRecord
 from sentinel.db.models.tenant import Tenant
-from sentinel.pipeline.camera import CameraConfig
+from sentinel.pipeline.camera import CameraConfig, demo_disabled
 from sentinel.pipeline.manager import get_manager
 from sentinel.pipeline.stream_target import (
     caller_may_see_camera,
@@ -87,6 +87,8 @@ async def add_camera(
 ) -> CameraResponse:
     if tenant.role != "superadmin":
         raise HTTPException(403, "Источник на общем сервере настраивает администратор сети")
+    if demo_disabled(req.url):
+        raise HTTPException(422, "Демонстрационные камеры отключены")
     if req.id.startswith(("hik-", "hc-")):
         raise HTTPException(422, "Для этой камеры используйте импорт Hik-Connect")
     if not req.tenant_id or req.tenant_id == "__all__":
@@ -195,6 +197,8 @@ async def test_connection(
     """Try opening an RTSP/video stream and grab one frame."""
     if tenant.role != "superadmin":
         raise HTTPException(403, "Проверка источника доступна администратору сети")
+    if demo_disabled(req.url):
+        raise HTTPException(422, "Демонстрационные камеры отключены")
     url = req.url.strip()
     if not url:
         raise HTTPException(400, "URL is empty")
@@ -297,6 +301,8 @@ async def camera_diagnostics(
 ) -> dict:
     """Safe stream status. Does not open the camera and does not rewrite the stored URL."""
     record = await db.get(CameraRecord, camera_id)
+    if record and demo_disabled(record.url, record.source_type):
+        raise HTTPException(404, "Камера не найдена")
     runtime = get_manager().diagnostics(camera_id)
     if runtime and record and runtime["tenant_id"] != record.tenant_id:
         runtime = None
@@ -359,7 +365,7 @@ async def load_cameras_from_db() -> list[CameraConfig]:
             select(CameraRecord).where(CameraRecord.enabled == True)  # noqa: E712
         )).scalars().all()
 
-    return [camera_config(r) for r in rows]
+    return [camera_config(r) for r in rows if not demo_disabled(r.url, r.source_type)]
 
 
 def camera_config(record: CameraRecord) -> CameraConfig:

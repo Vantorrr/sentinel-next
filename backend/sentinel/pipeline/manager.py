@@ -16,7 +16,7 @@ from loguru import logger
 
 from sentinel.core.config import get_settings
 from sentinel.core.events import EventBus, EventType, SentinelEvent
-from sentinel.pipeline.camera import CameraConfig, CameraFrame, CameraReader
+from sentinel.pipeline.camera import CameraConfig, CameraFrame, CameraReader, demo_disabled
 from sentinel.pipeline.stream_target import (
     StreamState,
     classify_stream_url,
@@ -142,6 +142,8 @@ class PipelineManager:
         # cannot be stopped, and a second flight must not start over it.
 
     def add_camera(self, config: CameraConfig, *, start: bool = True) -> None:
+        if demo_disabled(config.url, config.source_type):
+            raise RuntimeError("Демонстрационные камеры отключены")
         if config.id in self._tasks and not self._tasks[config.id].done():
             logger.warning("Camera '{}' already running — skipping", config.id)
             return

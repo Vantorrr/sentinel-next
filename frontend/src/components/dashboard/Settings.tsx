@@ -22,11 +22,9 @@ import { BrowserPush } from "./BrowserPush";
 
 type Props = {
   tab: "book" | "schedule" | "notifications";
-  demo: boolean;
   superuser: boolean;
   canEdit: boolean;
   scope: string;
-  plan: Plan;
   setPlan: (plan: Plan) => void;
   cameras: Camera[];
   salons: Salon[];
@@ -52,80 +50,6 @@ const thresholds: Record<string, string> = {
   "RB-CH3-UNATTENDED": "max_wait_seconds",
   "RB-CH11-RECEPTION-EMPTY": "max_absence_seconds",
 };
-const sample: [string, string, string, string, number][] = [
-  [
-    "RB-CH3-UNATTENDED",
-    "Гость без встречи",
-    "§ 3.1, пп. 2, 3 и 6, с. 11",
-    "Если гостя уже встретили и пригласили подождать, эпизод требует ручной проверки.",
-    15,
-  ],
-  [
-    "RB-CH11-RECEPTION-EMPTY",
-    "Ресепшен без присмотра",
-    "§ 17.3, п. 2, с. 52",
-    "Мастер может подменять администратора у стойки.",
-    5,
-  ],
-  [
-    "RB-CH3-STANDING",
-    "Встреча стоя",
-    "§ 3.1, п. 3, с. 11",
-    "Видно ли позу администратора в момент встречи.",
-    0,
-  ],
-  [
-    "RB-CH3-UNIFORM",
-    "Форма администратора",
-    "§ 1.2, пп. 1 и 7, с. 5–6",
-    "Проверьте роль сотрудника и сезонные варианты одежды.",
-    0,
-  ],
-  ["RB-CH3-DESK", "Порядок на стойке", "Гл. 12, п. 5, с. 39", "Крупные видимые загрязнения на стойке.", 0],
-  [
-    "RB-CH3-WAI",
-    "Приветствие «вай»",
-    "§ 3.1, п. 3, с. 11",
-    "Короткий жест может оказаться между снимками.",
-    0,
-  ],
-  [
-    "RB-CH6-TEA",
-    "Чай после процедуры",
-    "Гл. 6, п. 1, с. 18 · гл. 15, п. 22, с. 45",
-    "Уточните этап визита и загрузку салона.",
-    0,
-  ],
-  [
-    "RB-CH3-PHONE",
-    "Телефон при госте",
-    "Локальная проверка",
-    "По изображению нельзя отличить служебный звонок от личного.",
-    0,
-  ],
-];
-
-// Separate, in-memory preview state. No authenticated data is read or written in demo.
-const demoPlans = new Map<string, Plan>();
-const demoChanges = new Map<string, Change>();
-function previewRules(scope: string, cam: string): Rule[] {
-  return sample.map(([code, title, source_ref, description, score_penalty]) => {
-    const salon = demoChanges.get(scope + ":" + code),
-      camera = cam ? demoChanges.get(custom(scope, cam) + ":" + code) : undefined;
-    return {
-      code,
-      title,
-      source_ref,
-      description,
-      score_penalty,
-      detector_type: thresholds[code] ? "timer" : "vlm",
-      detector_available: true,
-      scope: camera ? "camera" : salon ? "salon" : "network",
-      enabled: camera?.enabled ?? salon?.enabled ?? code !== "RB-CH3-PHONE",
-      params_json: { ...salon?.params_json, ...camera?.params_json },
-    };
-  });
-}
 
 function Switch({
   label,
@@ -300,7 +224,7 @@ function RuleRow({
   );
 }
 
-function Rules({ scope, demo, canEdit, cameras }: Props) {
+function Rules({ scope, canEdit, cameras }: Props) {
   const [cam, select] = useState("");
   const query = custom(scope, cam);
   const [data, setData] = useState<{ query: string; rows: Rule[] }>();
@@ -308,8 +232,7 @@ function Rules({ scope, demo, canEdit, cameras }: Props) {
   const [revision, reload] = useState(0);
   useEffect(() => {
     let current = true;
-    const load = demo ? Promise.resolve(previewRules(scope, cam)) : req<Rule[]>(base + "rules?" + query);
-    load
+    req<Rule[]>(base + "rules?" + query)
       .then((rows) => {
         if (current) {
           setData({ query, rows });
@@ -322,19 +245,14 @@ function Rules({ scope, demo, canEdit, cameras }: Props) {
     return () => {
       current = false;
     };
-  }, [scope, cam, demo, query, revision]);
+  }, [query, revision]);
   async function save(rule: Rule, value: Change | null) {
-    if (demo) {
-      if (value) demoChanges.set(query + ":" + rule.code, value);
-      else demoChanges.delete(query + ":" + rule.code);
-    } else {
-      await req(
-        base + "rules/" + encodeURIComponent(rule.code) + "?" + query,
-        value ? { method: "PUT", body: JSON.stringify(value) } : { method: "DELETE" },
-      );
-    }
+    await req(
+      base + "rules/" + encodeURIComponent(rule.code) + "?" + query,
+      value ? { method: "PUT", body: JSON.stringify(value) } : { method: "DELETE" },
+    );
     reload((n) => n + 1);
-    toast.success(demo ? "Изменения сохранены в демо" : "Правило обновлено");
+    toast.success("Правило обновлено");
   }
   const rows = data?.query === query ? data.rows : null;
   return (
@@ -374,6 +292,8 @@ function Rules({ scope, demo, canEdit, cameras }: Props) {
         </div>
       ) : !rows ? (
         <p role="status">Загружаем правила…</p>
+      ) : !rows.length ? (
+        <p className="muted text-sm">В каталоге пока нет правил.</p>
       ) : (
         <div className="divide-y divide-slate-100">
           {[...rows]
@@ -410,21 +330,17 @@ const zones = [
   "Asia/Kamchatka",
 ];
 
-function Hours({ demo, scope, plan, setPlan, canEdit }: Props) {
+function Hours({ scope, setPlan, canEdit }: Props) {
   const [initial, setInitial] = useState<Plan>();
   const [draft, setDraft] = useState<Plan>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [revision, reload] = useState(0);
   const mounted = useRef(false);
-  const [previewPlan] = useState(plan);
   useEffect(() => {
     mounted.current = true;
     let current = true;
-    const task = demo
-      ? Promise.resolve(demoPlans.get(scope) ?? previewPlan)
-      : req<Plan>(base + "schedule?" + scope);
-    task
+    req<Plan>(base + "schedule?" + scope)
       .then((value) => {
         if (current) {
           setDraft(value);
@@ -439,7 +355,7 @@ function Hours({ demo, scope, plan, setPlan, canEdit }: Props) {
       current = false;
       mounted.current = false;
     };
-  }, [scope, demo, revision, previewPlan]);
+  }, [scope, revision]);
   if (error)
     return (
       <section className="sheet row err">
@@ -484,15 +400,15 @@ function Hours({ demo, scope, plan, setPlan, canEdit }: Props) {
     }
     setSaving(true);
     try {
-      if (demo) demoPlans.set(scope, next);
-      const saved = demo
-        ? next
-        : await req<Plan>(base + "schedule?" + scope, { method: "PUT", body: JSON.stringify(next) });
+      const saved = await req<Plan>(base + "schedule?" + scope, {
+        method: "PUT",
+        body: JSON.stringify(next),
+      });
       if (mounted.current) {
         setInitial(saved);
         setDraft(saved);
         setPlan(saved);
-        toast.success(demo ? "Расписание сохранено в демо" : "Расписание сохранено");
+        toast.success("Расписание сохранено");
       }
     } catch (e) {
       toast.error(errorMessage(e));
@@ -678,12 +594,12 @@ function Hours({ demo, scope, plan, setPlan, canEdit }: Props) {
 }
 
 export function Settings(props: Props) {
-  const { tab, scope, demo, superuser, salons, choose, canEdit } = props;
+  const { tab, scope, superuser, salons, choose, canEdit } = props;
   if (tab === "notifications")
     return canEdit ? (
       <>
-        <Notifications {...{ scope, demo, superuser, salons, choose }} />
-        {!demo && !superuser && <BrowserPush />}
+        <Notifications {...{ scope, superuser, salons, choose }} />
+        {!superuser && <BrowserPush />}
       </>
     ) : (
       <div className="sheet muted">Получателей настраивает администратор салона.</div>

@@ -354,7 +354,6 @@ export interface Camera {
   last_frame_at?: string;
   poll_interval_sec?: number;
   retry_in_sec?: number;
-  sample?: number;
   id: string;
   name: string;
   url: string;
@@ -396,7 +395,7 @@ export function errorMessage(err: unknown): string {
 }
 
 export function cameraHasFrame(cam: { running: boolean; stream_status?: string }): boolean {
-  if (cam.stream_status) return cam.stream_status === "online" || cam.stream_status === "demo";
+  if (cam.stream_status) return cam.stream_status === "online";
   return cam.running;
 }
 

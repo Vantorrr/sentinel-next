@@ -36,6 +36,13 @@ from sentinel.services.hikconnect.openapi import (
 cfg = get_settings()
 
 
+def demo_disabled(url: str, source_type: str = "stream") -> bool:
+    """Persisted rows and direct camera creation must obey the same opt-in."""
+    return not cfg.DEMO_MODE and (
+        url.strip().casefold() == "demo" or source_type == "demo"
+    )
+
+
 class CameraStatus(StrEnum):
     CONNECTING = "connecting"
     ONLINE = "online"
@@ -123,13 +130,18 @@ class CameraReader:
 
     async def stream(self) -> AsyncIterator[CameraFrame]:
         """Infinite generator. Reconnects on failure."""
+        if demo_disabled(self.config.url, self.config.source_type):
+            self.state.status = "offline"
+            self.state.last_error = "Демонстрационные камеры отключены"
+            self.status = CameraStatus.OFFLINE
+            return
         if self.config.snapshots:
             async for frame in self._snapshot_stream():
                 yield frame
             return
         url = self.config.url.strip()
 
-        if url == "demo":
+        if url.casefold() == "demo":
             async for frame in self._demo_stream():
                 yield frame
             return
@@ -351,7 +363,7 @@ class CameraReader:
         interval = 1.0 / max(1, self.config.fps_inference)
         rng = np.random.default_rng(42)
 
-        while True:
+        while cfg.DEMO_MODE:
             t0 = time.monotonic()
             # Dark grey frame with noise + timestamp watermark
             frame = (rng.integers(20, 40, (480, 640, 3)) ).astype(np.uint8)

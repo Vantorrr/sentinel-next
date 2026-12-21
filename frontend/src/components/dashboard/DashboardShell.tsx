@@ -1,5 +1,5 @@
 "use client";
-import { useState, useCallback, useContext, useEffect, useRef } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import { Bell, CalendarDays, ChevronDown, Menu, RefreshCw } from "lucide-react";
 import toast from "react-hot-toast";
 import { adminApi, authApi, camerasApi, errorMessage, req, type Camera } from "@/lib/api";
@@ -7,10 +7,6 @@ import {
   dayStart,
   dayString,
   defaultPlan,
-  demoCameras,
-  demoSalons,
-  sampleStats,
-  samples,
   shift,
   type Remark,
   type Plan,
@@ -19,10 +15,10 @@ import {
   type Status,
 } from "@/lib/pilot";
 import { useSentinelStore } from "@/lib/store";
-import { Preview } from "../LoginGate";
+
 import { Sidebar, type Tab, nav } from "./Sidebar";
 import { CameraGrid } from "./CameraGrid";
-import { Metrics, Remarks, Review, Report, Modal } from "./OverviewPanel";
+import { Metrics, Remarks, Review, Report } from "./OverviewPanel";
 import { Settings } from "./Settings";
 import { EventFeed } from "./EventFeed";
 import { ChatDrawer } from "./ChatDrawer";
@@ -35,10 +31,9 @@ import { AnalyticsPanel } from "./AnalyticsPanel";
 export type { Tab } from "./Sidebar";
 
 export function DashboardShell() {
-  const demo = useContext(Preview),
-    superuser = demo || authApi.isSuperadmin();
+  const superuser = authApi.isSuperadmin();
   const [inviteSalon] = useState(() => {
-    if (demo || typeof window === "undefined") return "";
+    if (typeof window === "undefined") return "";
     const link = new URLSearchParams(location.search).get("notifications") || "";
     return /^[a-zA-Z0-9_-]{1,80}$/.test(link) ? link : "";
   });
@@ -47,7 +42,7 @@ export function DashboardShell() {
     [chat, setChat] = useState(false);
   const [salon, setSalon] = useState(superuser ? inviteSalon : authApi.getUser()?.tenant_id || "");
   const [salons, setSalons] = useState<Salon[]>(
-    demo ? demoSalons : superuser ? [] : [{ id: salon, name: authApi.getUser()?.tenant_name || "Мой салон" }],
+    superuser ? [] : [{ id: salon, name: authApi.getUser()?.tenant_name || "Мой салон" }],
   );
   const [plan, setPlan] = useState<Plan>(defaultPlan),
     [date, setDate] = useState("");
@@ -61,7 +56,7 @@ export function DashboardShell() {
     trend: Stats["daily"];
     cameras: Camera[];
   }>();
-  const [demoRows, setDemoRows] = useState<Record<string, Remark[]>>({});
+
   const [picked, pick] = useState<Remark | null>(null),
     [error, setError] = useState(""),
     [rev, refresh] = useState(0);
@@ -96,15 +91,15 @@ export function DashboardShell() {
     setLimit(100);
   }
   useEffect(() => {
-    if (!demo && superuser)
+    if (superuser)
       adminApi
         .listTenants()
         .then((x) => setSalons(x.filter((t) => t.is_active && t.slug !== "legacy")))
         .catch(() => toast.error("Не удалось получить список салонов"));
-  }, [demo, superuser, tab, rev]);
+  }, [superuser, tab, rev]);
   useEffect(() => {
     let active = true;
-    if (!demo && salon)
+    if (salon)
       req<Plan>("/analytics/redbook/schedule?" + scope)
         .then((x) => {
           if (active) setPlan(x);
@@ -113,9 +108,8 @@ export function DashboardShell() {
     return () => {
       active = false;
     };
-  }, [scope, demo, salon]);
+  }, [scope, salon]);
   useEffect(() => {
-    if (demo) return;
     let alive = true,
       busy = false;
     const load = async () => {
@@ -155,9 +149,9 @@ export function DashboardShell() {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", load);
     };
-  }, [demo, key, period, scope, day, timezone, limit, tab, rev, lastEvent]);
+  }, [key, period, scope, day, timezone, limit, tab, rev, lastEvent]);
   useEffect(() => {
-    if (!demo && !auto.current) {
+    if (!auto.current) {
       auto.current = true;
       const id = new URLSearchParams(location.search).get("incident");
       if (id && /^\d+$/.test(id))
@@ -165,39 +159,23 @@ export function DashboardShell() {
           .then(pick)
           .catch(() => toast.error("Замечание недоступно"));
     }
-  }, [demo]);
+  }, []);
   const loaded = data?.key === key ? data : null;
-  const rows = demo
-    ? (demoRows[day] || samples(day)).filter((x) => !salon || x.tenant_id === salon)
-    : loaded?.rows || [];
-  const all = demo ? demoCameras(today) : loaded?.cameras || [],
+  const rows = loaded?.rows || [];
+  const all = loaded?.cameras || [],
     cams = all.filter((c) => !salon || c.tenant_id === salon);
-  const stats = demo ? sampleStats(rows, day) : loaded?.stats;
-  const trend = demo ? stats?.daily : loaded?.trend;
+  const stats = loaded?.stats;
+  const trend = loaded?.trend;
   const unread = rows.filter((x) => x.status === "new").length;
-  const canEdit = demo || authApi.getUser()?.role !== "viewer";
-  const real = !demo && superuser;
+  const canEdit = authApi.getUser()?.role !== "viewer";
+
   async function review(status: Status, note: string) {
     if (!picked) return;
-    if (demo) {
-      const updated = {
-        ...picked,
-        status,
-        resolution_note: note,
-        acknowledged_at:
-          picked.acknowledged_at || new Date(Date.parse(picked.created_at) + 120000).toISOString(),
-      };
-      setDemoRows({
-        ...demoRows,
-        [day]: (demoRows[day] || samples(day)).map((x) => (x.id === updated.id ? updated : x)),
-      });
-    } else {
-      await req("/analytics/alerts/" + picked.id, {
-        method: "PATCH",
-        body: JSON.stringify({ status, resolution_note: note || undefined }),
-      });
-      reload();
-    }
+    await req("/analytics/alerts/" + picked.id, {
+      method: "PATCH",
+      body: JSON.stringify({ status, resolution_note: note || undefined }),
+    });
+    reload();
     pick(null);
     toast.success("Статус обновлён");
   }
@@ -215,7 +193,7 @@ export function DashboardShell() {
         salon={salon}
         salons={salons}
         unread={unread}
-        demo={demo}
+
         open={mobile}
         close={() => setMobile(false)}
         ask={() => setChat(true)}
@@ -227,14 +205,10 @@ export function DashboardShell() {
               <Menu />
             </button>
             <h1>{nav[tab][0]}</h1>
-            {demo ? (
-              <span className="preview">Демо</span>
-            ) : (
-              <span className="connection">
-                <i className={connected ? "ok" : "off"} />
-                {connected ? "В сети" : "Переподключение"}
-              </span>
-            )}
+            <span className="connection">
+              <i className={connected ? "ok" : "off"} />
+              {connected ? "В сети" : "Переподключение"}
+            </span>
             <div className="headActions">
               {showDate && (
                 <label className="datepick">
@@ -290,7 +264,7 @@ export function DashboardShell() {
                   salon={salon}
                   reload={reload}
                   timezone={timezone}
-                  admin={real}
+                  admin={superuser}
                   ready={!!stats}
                 />
               )}
@@ -321,12 +295,11 @@ export function DashboardShell() {
                     stats={stats}
                     trend={trend || []}
                     period={period}
-                    salons={salons}
                     all={all}
-                    demo={demo}
+
                     superuser={superuser}
                   />
-                  {!demo && !superuser && (
+                  {!superuser && (
                     <details className="sheet">
                       <summary>Посещения и сводки</summary>
                       <AnalyticsPanel />
@@ -337,9 +310,9 @@ export function DashboardShell() {
               {(tab === "book" || tab === "schedule" || tab === "notifications") && (
                 <Settings
                   tab={tab}
-                  demo={demo}
+
                   scope={scope}
-                  plan={plan}
+
                   setPlan={setPlan}
                   canEdit={canEdit}
                   cameras={cams}
@@ -348,7 +321,7 @@ export function DashboardShell() {
                   superuser={superuser}
                 />
               )}
-              {tab === "zones" && <ZonesPanel salon={salon} demo={demo} cameras={cams} canEdit={canEdit} />}
+              {tab === "zones" && <ZonesPanel salon={salon} cameras={cams} canEdit={canEdit} />}
               {tab === "events" && (
                 <div className="h-[75vh]">
                   <EventFeed />
@@ -356,7 +329,7 @@ export function DashboardShell() {
               )}
               {tab === "persons" && <PersonsPanel />}
               {tab === "heatmap" && <HeatmapView />}
-              {tab === "admin" && real && (
+              {tab === "admin" && superuser && (
                 <AdminPanel
                   openSalon={(id, tab) => {
                     choose(id);
@@ -382,26 +355,7 @@ export function DashboardShell() {
           canEdit={canEdit}
         />
       )}
-      {chat &&
-        (demo ? (
-          <Modal title="Сводка смены" close={() => setChat(false)}>
-            <p>
-              За день зафиксировано замечаний — {stats?.total}. Критичных — {stats?.critical}. Новых на разбор
-              — {unread}.
-            </p>
-            <button
-              className="cta"
-              onClick={() => {
-                openNew();
-                setChat(false);
-              }}
-            >
-              Разобрать новые
-            </button>
-          </Modal>
-        ) : (
-          <ChatDrawer onClose={() => setChat(false)} />
-        ))}
+      {chat && <ChatDrawer onClose={() => setChat(false)} />}
     </div>
   );
 }

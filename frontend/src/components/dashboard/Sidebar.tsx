@@ -50,18 +50,18 @@ type Props = {
   choose: (id: string) => void;
   close: () => void;
   open: boolean;
-  demo: boolean;
+
   unread: number;
   ask: () => void;
 };
-export function Sidebar({ active, go, salons, salon, choose, close, open, demo, unread, ask }: Props) {
+export function Sidebar({ active, go, salons, salon, choose, close, open, unread, ask }: Props) {
   const [picker, setPicker] = useState(false),
     [search, setSearch] = useState(""),
     [more, setMore] = useState(false);
-  const superuser = demo || authApi.isSuperadmin();
+  const superuser = authApi.isSuperadmin();
   const user = authApi.getUser();
   const title = salons.find((x) => x.id === salon)?.name || (superuser ? "Все салоны" : user?.tenant_name);
-  const name = demo ? "Анна Смирнова" : user?.name || user?.email || "Пользователь";
+  const name = user?.name || user?.email || "Пользователь";
   const links = (keys: Tab[]) =>
     keys.map((id) => {
       const [label, Icon] = nav[id];
@@ -150,32 +150,29 @@ export function Sidebar({ active, go, salons, salon, choose, close, open, demo, 
           {links(["overview", "cameras", "alerts", "book", "analytics"])}
           <hr />
           {links(["notifications", "zones", "schedule"])}
-          {!demo && (
-            <>
-              <button onClick={() => setMore(!more)}>
-                <PanelsTopLeft size={19} />
-                Инструменты
-                {more ? (
-                  <ChevronUp className="ml-auto" size={15} />
-                ) : (
-                  <ChevronDown className="ml-auto" size={15} />
-                )}
-              </button>
-              {more && links(["events", "persons", "heatmap"])}
-              {superuser && links(["admin"])}
-            </>
-          )}
+
+          <button onClick={() => setMore(!more)}>
+            <PanelsTopLeft size={19} />
+            Инструменты
+            {more ? (
+              <ChevronUp className="ml-auto" size={15} />
+            ) : (
+              <ChevronDown className="ml-auto" size={15} />
+            )}
+          </button>
+          {more && links(["events", "persons", "heatmap"])}
+          {superuser && links(["admin"])}
         </nav>
         <div className="lower">
           <button className="ask" onClick={ask}>
             <Sparkles size={18} />
-            {demo ? "Сводка смены" : "AI-ассистент"}
+            AI-ассистент
           </button>
           <button
             className="profile"
-            title={demo ? "Войти в кабинет" : "Выйти"}
+            title="Выйти"
             onClick={async () => {
-              if (!demo && "serviceWorker" in navigator && "PushManager" in window) {
+              if ("serviceWorker" in navigator && "PushManager" in window) {
                 try {
                   const reg = await navigator.serviceWorker.getRegistration();
                   const sub = await reg?.pushManager.getSubscription();
@@ -199,17 +196,15 @@ export function Sidebar({ active, go, salons, salon, choose, close, open, demo, 
             <span>
               <strong>{name}</strong>
               <small>
-                {demo
-                  ? "Войти в кабинет"
-                  : superuser
-                    ? "Суперадмин"
-                    : user?.role === "viewer"
-                      ? "Наблюдатель"
-                      : user?.telegram_role === "owner"
-                        ? "Владелец"
-                        : user?.telegram_role === "admin"
-                          ? "Смена"
-                          : "Управляющий"}
+                {superuser
+                  ? "Суперадмин"
+                  : user?.role === "viewer"
+                    ? "Наблюдатель"
+                    : user?.telegram_role === "owner"
+                      ? "Владелец"
+                      : user?.telegram_role === "admin"
+                        ? "Смена"
+                        : "Управляющий"}
               </small>
             </span>
             <LogOut size={17} />

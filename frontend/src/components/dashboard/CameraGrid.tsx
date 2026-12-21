@@ -39,7 +39,6 @@ const health: Record<string, string> = {
   encrypted: "Шифрование",
   unreachable: "Нет доступа",
   offline: "Офлайн",
-  demo: "Демо",
 };
 const analysis: Record<string, string> = {
   ready: "Анализ активен",
@@ -132,7 +131,7 @@ export function CameraGrid({ cameras, compact, full, salons, salon, reload, time
         {!ready && [0, 1, 2].map((n) => <div key={n} className="lens skeleton" />)}
         {list.map((c) => (
           <button className="lens" key={c.id} onClick={() => expand(c.id)}>
-            <Picture sample={c.sample} path={src(c)} stamp={c.last_frame_at} />
+            <Picture path={src(c)} stamp={c.last_frame_at} />
             <div className="lensInfo">
               <span className="onlineTag">
                 <i className={c.stream_status === "online" ? "ok" : "off"} />
@@ -164,7 +163,7 @@ export function CameraGrid({ cameras, compact, full, salons, salon, reload, time
       {selected && (
         <Modal wide title={selected.name} close={() => expand("")}>
           <div className="evidence">
-            <Picture sample={selected.sample} path={src(selected)} stamp={selected.last_frame_at} />
+            <Picture path={src(selected)} stamp={selected.last_frame_at} />
           </div>
           <div className="row">
             <strong>{name(selected)}</strong>
@@ -473,7 +472,7 @@ function AddCameraModal({
         location_id: locationId,
         fps_inference: stream === "sub" ? 10 : 5,
       });
-      if (cam.stream_status === "online" || cam.stream_status === "demo") {
+      if (cam.stream_status === "online") {
         toast.success(`Камера «${cam.name}»: кадр получен`);
       } else {
         toast(`Камера «${cam.name}» сохранена. Онлайн только после первого кадра.`);

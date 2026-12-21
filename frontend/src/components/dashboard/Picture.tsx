@@ -29,9 +29,9 @@ export function usePicture(path?: string, stamp?: string) {
   );
   return image && image.path === path ? image.src : undefined;
 }
-export function Picture({ sample, path, stamp }: { sample?: number; path?: string; stamp?: string }) {
-  const src = usePicture(sample == null ? path : undefined, stamp);
-  if (sample != null) return <div className={"sample sample" + sample} />;
+export function Picture({ path, stamp }: { path?: string; stamp?: string }) {
+  const src = usePicture(path, stamp);
+
   if (src)
     return (
       <div role="img" aria-label="Снимок" className="still" style={{ backgroundImage: `url(${src})` }} />

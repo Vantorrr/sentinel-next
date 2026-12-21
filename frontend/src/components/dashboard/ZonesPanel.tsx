@@ -16,7 +16,7 @@ const types: Record<string, [string, string]> = {
   custom: ["Другая зона", "#70698F"],
 };
 
-type Props = { salon: string; demo: boolean; cameras: Camera[]; canEdit: boolean };
+type Props = { salon: string; cameras: Camera[]; canEdit: boolean };
 type Shape = Pick<
   Zone,
   | "zone_type"
@@ -42,102 +42,22 @@ function createShape(type: string, polygon: number[][] = [], id = ""): Shape {
   };
 }
 
-function examples(sample?: number): Shape[] {
-  const desk = createShape(
-    "staff_desk",
-    [
-      [536, 276],
-      [1190, 149],
-      [1190, 448],
-      [560, 650],
-    ],
-    "2",
-  );
-  const reception = createShape(
-    "reception",
-    [
-      [417, 280],
-      [1456, 90],
-      [1594, 618],
-      [1100, 1022],
-      [480, 808],
-    ],
-    "1",
-  );
-  if (sample === 0) return [reception, desk];
-  if (sample === 1)
-    return [
-      createShape(
-        "entrance",
-        [
-          [953, 55],
-          [1881, 125],
-          [1661, 987],
-          [949, 674],
-        ],
-        "3",
-      ),
-    ];
-  if (sample === 2)
-    return [
-      createShape(
-        "waiting",
-        [
-          [121, 320],
-          [1255, 245],
-          [1744, 856],
-          [255, 1040],
-        ],
-        "4",
-      ),
-    ];
-  return [];
-}
-
-const demoPreset = () => [
-  createShape(
-    "entrance",
-    [
-      [40, 200],
-      [700, 200],
-      [700, 1000],
-      [40, 1000],
-    ],
-    "1",
-  ),
-  createShape(
-    "reception",
-    [
-      [720, 180],
-      [1500, 180],
-      [1500, 900],
-      [720, 900],
-    ],
-    "2",
-  ),
-  createShape(
-    "waiting",
-    [
-      [1100, 400],
-      [1850, 400],
-      [1850, 1050],
-      [1100, 1050],
-    ],
-    "3",
-  ),
-];
-
 const clamp = (n: number, max: number) => Math.min(max, Math.max(0, Math.round(n)));
-const cameraLabel = (cam: Camera, demo: boolean) =>
-  [demo ? cam.location_id : cam.hik_serial, cam.name || cam.id, cam.hik_channel && "Канал " + cam.hik_channel]
+const cameraLabel = (cam: Camera) =>
+  [cam.hik_serial, cam.name || cam.id, cam.hik_channel && "Канал " + cam.hik_channel]
     .filter(Boolean)
     .join(" · ");
 
-export function ZonesPanel({ salon, demo, cameras, canEdit }: Props) {
+export function ZonesPanel({ salon, cameras, canEdit }: Props) {
   const [selected, setSelected] = useState("");
   const options = cameras.filter((c) => !salon || c.tenant_id === salon);
   const camera = options.find((c) => c.id === selected) ?? options.find((c) => c.last_frame_at) ?? options[0];
-  if (!camera) return <div className="sheet muted">Сначала подключите камеру в разделе «Камеры».</div>;
+  if (!camera)
+    return (
+      <div className="sheet muted">
+        {canEdit ? "Сначала подключите камеру в разделе «Камеры»." : "Нет доступных камер."}
+      </div>
+    );
   return (
     <section className="sheet">
       <div className="row flex-wrap mb-5">
@@ -150,19 +70,19 @@ export function ZonesPanel({ salon, demo, cameras, canEdit }: Props) {
         >
           {options.map((c) => (
             <option key={c.id} value={c.id}>
-              {cameraLabel(c, demo)}
+              {cameraLabel(c)}
             </option>
           ))}
         </select>
       </div>
-      <Editor key={camera.id} cam={camera} demo={demo} canEdit={canEdit} />
+      <Editor key={camera.id} cam={camera} canEdit={canEdit} />
     </section>
   );
 }
 
-function Editor({ cam, demo, canEdit }: { cam: Camera; demo: boolean; canEdit: boolean }) {
+function Editor({ cam, canEdit }: { cam: Camera; canEdit: boolean }) {
   const id = encodeURIComponent(cam.id);
-  const path = demo || !cam.last_frame_at ? undefined : "/cameras/" + id + "/snapshot";
+  const path = !cam.last_frame_at ? undefined : "/cameras/" + id + "/snapshot";
   const src = usePicture(path, cam.last_frame_at);
   const [zones, setZones] = useState<Shape[]>([]);
   const [draft, setDraft] = useState<Shape>();
@@ -175,23 +95,17 @@ function Editor({ cam, demo, canEdit }: { cam: Camera; demo: boolean; canEdit: b
   const drag = useRef<number | null>(null);
   const width = dimensions?.[0] || cam.frame_width || 1920;
   const height = dimensions?.[1] || cam.frame_height || 1080;
-  const hasImage = demo ? cam.sample != null : !!src;
+  const hasImage = !!src;
   const selected = draft ?? zones[0];
   const vertices = selected?.polygon ?? [];
   const color = selected ? (types[selected.zone_type]?.[1] ?? "#236BE8") : "#236BE8";
   const editable = canEdit && !busy && !loading;
   const drawing = editable && !!selected && hasImage;
-  const storageKey = "sentinel.demo.zones." + id;
-  const sample = cam.sample;
 
   useEffect(() => {
     let current = true;
-    const load = async () => {
-      if (!demo) return zonesApi.listForCamera(id);
-      const saved = sessionStorage.getItem(storageKey);
-      return saved ? (JSON.parse(saved) as Shape[]) : examples(sample);
-    };
-    load()
+    zonesApi
+      .listForCamera(id)
       .then((items) => {
         if (current) {
           setZones(items);
@@ -207,7 +121,7 @@ function Editor({ cam, demo, canEdit }: { cam: Camera; demo: boolean; canEdit: b
     return () => {
       current = false;
     };
-  }, [demo, id, revision, sample, storageKey]);
+  }, [id, revision]);
 
   function patch(changes: Partial<Shape>) {
     if (editable && selected) setDraft({ ...selected, ...changes });
@@ -232,7 +146,6 @@ function Editor({ cam, demo, canEdit }: { cam: Camera; demo: boolean; canEdit: b
     setError("");
     try {
       const updated = await action();
-      if (demo) sessionStorage.setItem(storageKey, JSON.stringify(updated));
       setZones(updated);
       setDraft(updated.find((z) => z.id === selectedId));
       toast.success(message);
@@ -266,11 +179,9 @@ function Editor({ cam, demo, canEdit }: { cam: Camera; demo: boolean; canEdit: b
     const data = { zone_type, name, polygon, staff_required, max_absence_seconds, max_wait_seconds };
     void modify(
       async () => {
-        const result = demo
-          ? { ...selected, name, id: zoneId || crypto.randomUUID() }
-          : zoneId
-            ? await zonesApi.update(zoneId, { ...data, is_active })
-            : await zonesApi.create(id, data);
+        const result = zoneId
+          ? await zonesApi.update(zoneId, { ...data, is_active })
+          : await zonesApi.create(id, data);
         return zoneId ? zones.map((z) => (z.id === zoneId ? result : z)) : [result, ...zones];
       },
       zoneId ? "Зона обновлена" : "Зона добавлена",
@@ -280,7 +191,7 @@ function Editor({ cam, demo, canEdit }: { cam: Camera; demo: boolean; canEdit: b
   function remove() {
     if (!selected?.id || !window.confirm("Удалить зону «" + selected.name + "»?")) return;
     void modify(async () => {
-      if (!demo) await zonesApi.delete(selected.id);
+      await zonesApi.delete(selected.id);
       return zones.filter((z) => z.id !== selected.id);
     }, "Зона удалена");
   }
@@ -293,7 +204,6 @@ function Editor({ cam, demo, canEdit }: { cam: Camera; demo: boolean; canEdit: b
     )
       return;
     void modify(async () => {
-      if (demo) return demoPreset();
       await zonesApi.applyRedbookPresets(id, {
         frame_width: width,
         frame_height: height,
@@ -318,18 +228,14 @@ function Editor({ cam, demo, canEdit }: { cam: Camera; demo: boolean; canEdit: b
             </div>
           ) : (
             <>
-              {demo ? (
-                <div className={"sample sample" + cam.sample} />
-              ) : (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img
-                  src={src}
-                  alt={cam.name}
-                  className="absolute inset-0 w-full h-full"
-                  draggable={false}
-                  onLoad={(e) => setDimensions([e.currentTarget.naturalWidth, e.currentTarget.naturalHeight])}
-                />
-              )}
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={src}
+                alt={cam.name}
+                className="absolute inset-0 w-full h-full"
+                draggable={false}
+                onLoad={(e) => setDimensions([e.currentTarget.naturalWidth, e.currentTarget.naturalHeight])}
+              />
               <svg
                 viewBox={`0 0 ${width} ${height}`}
                 className={"absolute inset-0 w-full h-full " + (drawing ? "cursor-crosshair" : "")}

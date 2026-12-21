@@ -3,10 +3,7 @@
 import { useEffect, useState } from "react";
 import {
   ArrowUpRight,
-  BellRing,
-  Check,
   CircleCheck,
-  CircleX,
   Copy,
   ExternalLink,
   Radio,
@@ -23,7 +20,6 @@ import type { Salon } from "@/lib/pilot";
 
 type Props = {
   scope: string;
-  demo: boolean;
   superuser: boolean;
   salons: Salon[];
   choose: (id: string) => void;
@@ -69,113 +65,7 @@ const states: Record<string, string> = {
   failed: "Ошибка",
 };
 
-function Sample({ name, role }: { name: string; role: Role }) {
-  const [status, setStatus] = useState("");
-  return (
-    <aside className="min-w-0 rounded-2xl bg-[#e6eef8] p-4 sm:p-5">
-      <div className="mb-4 flex items-center justify-between gap-2 text-sm text-slate-600">
-        <span className="flex items-center gap-2 font-semibold">
-          <BellRing size={16} />
-          Пример в Telegram
-        </span>
-        {status && (
-          <button className="link" onClick={() => setStatus("")}>
-            Сбросить
-          </button>
-        )}
-      </div>
-      <div className="mx-auto max-w-[360px] text-sm">
-        <p className="mb-2 text-center text-xs text-slate-600">
-          {roles[role][0]} · {roles[role][1].toLowerCase()}
-        </p>
-        {role === "support" ? (
-          <div className="space-y-2 rounded-2xl rounded-bl-sm bg-white p-4 shadow-sm">
-            <strong className="flex items-center gap-2">
-              <Radio size={16} />
-              Нет ответа от регистратора
-            </strong>
-            <p>{name} · Ресепшен</p>
-            <p className="text-xs text-slate-600">OPEN000555</p>
-          </div>
-        ) : (
-          <>
-            <div className="overflow-hidden rounded-2xl rounded-bl-sm bg-white shadow-sm">
-              <div
-                role="img"
-                aria-label="Пример кадра со входа в салон"
-                className="aspect-video"
-                style={{ background: "url(/pilot.jpg) right top / 200% 200% no-repeat" }}
-              />
-              <div className="space-y-2 p-4">
-                <div className="flex items-center justify-between gap-2">
-                  <strong className="flex items-center gap-2 text-rose-700">
-                    <span className="size-2 rounded-full bg-rose-500" />
-                    Критично · №120
-                  </strong>
-                  <span className="text-xs text-slate-500">14:28</span>
-                </div>
-                <div className="text-slate-600">{name} · Вход</div>
-                <div className="text-xs text-slate-500">
-                  Глава 3 · RB-CH3-UNATTENDED
-                  <br />§ 3.1, пп. 2, 3 и 6, с. 11
-                </div>
-                <p>
-                  <strong>Гость без внимания</strong>
-                  <br />У входа гость ждёт встречи больше 45 секунд.
-                </p>
-                <p>
-                  <strong>Что сделать</strong>
-                  <br />
-                  Подойдите к гостю, поприветствуйте и предложите помощь.
-                </p>
-                {role !== "admin" && !status && (
-                  <p>Нарушение продолжается {role === "manager" ? "4" : "15"} мин</p>
-                )}
-                {status && (
-                  <p className="font-semibold text-blue-700" role="status">
-                    {status}
-                  </p>
-                )}
-              </div>
-            </div>
-            {(!status || status === "В работе") && (
-              <div className="mt-1 grid grid-cols-2 gap-1 text-[13px] font-medium">
-                {!status && (
-                  <button
-                    className="flex items-center justify-center gap-1 rounded-lg bg-white/80 p-2 hover:bg-white"
-                    onClick={() => setStatus("В работе")}
-                  >
-                    <Check size={16} className="text-blue-600" />В работе
-                  </button>
-                )}
-                <button
-                  className={
-                    "flex items-center justify-center gap-1 rounded-lg bg-white/80 p-2 hover:bg-white " +
-                    (status ? "col-span-2" : "")
-                  }
-                  onClick={() => setStatus("Устранено")}
-                >
-                  <CircleCheck size={15} className="text-emerald-600" />
-                  Устранено
-                </button>
-                <button
-                  className="col-span-2 flex items-center justify-center gap-1 rounded-lg bg-white/80 p-2 hover:bg-white"
-                  onClick={() => setStatus("Ложное срабатывание")}
-                >
-                  <CircleX size={15} className="text-rose-600" />
-                  Ложное срабатывание
-                </button>
-              </div>
-            )}
-            <p className="mt-3 text-center text-xs text-slate-600">Кнопки меняют только пример.</p>
-          </>
-        )}
-      </div>
-    </aside>
-  );
-}
-
-function InviteLinks({ invite, close }: { invite: Invite; close: () => void }) {
+function InviteLinks({ invite, personal, close }: { invite: Invite; personal: boolean; close: () => void }) {
   const [group, setGroup] = useState(false);
   const [expired, setExpired] = useState(false);
   const url = group ? invite.group_url : invite.url;
@@ -201,23 +91,27 @@ function InviteLinks({ invite, close }: { invite: Invite; close: () => void }) {
       </div>
       {!expired && (
         <>
-          <div className="flex flex-wrap gap-2">
-            {([false, true] as const).map((g) => (
-              <button
-                key={String(g)}
-                aria-pressed={group === g}
-                className={group === g ? "cta" : "outlineBtn"}
-                onClick={() => setGroup(g)}
-              >
-                {g ? <UsersRound size={16} /> : <UserRound size={16} />}
-                {g ? "Группа" : "Личный чат"}
-              </button>
-            ))}
-          </div>
+          {!personal && (
+            <div className="flex flex-wrap gap-2">
+              {([false, true] as const).map((g) => (
+                <button
+                  key={String(g)}
+                  aria-pressed={group === g}
+                  className={group === g ? "cta" : "outlineBtn"}
+                  onClick={() => setGroup(g)}
+                >
+                  {g ? <UsersRound size={16} /> : <UserRound size={16} />}
+                  {g ? "Группа" : "Личный чат"}
+                </button>
+              ))}
+            </div>
+          )}
           <p>
-            {group
-              ? "Добавлять бота и нажимать кнопки могут администраторы группы. Дайте боту права администратора для проверки ролей. Все участники увидят снимки."
-              : "Откройте ссылку и нажмите «Запустить» или передайте её получателю."}
+            {personal
+              ? "Нажмите «Запустить» в личном чате с ботом. Повторно вводить ключ не нужно."
+              : group
+                ? "Добавлять бота и нажимать кнопки могут администраторы группы. Дайте боту права администратора для проверки ролей. Все участники увидят снимки."
+                : "Откройте ссылку и нажмите «Запустить» или передайте её получателю."}
           </p>
           <p className="muted">
             Первое подключение использует приглашение. Действует до{" "}
@@ -303,30 +197,30 @@ function Journal({ logs, targets }: { logs: Delivery[]; targets: Target[] }) {
 
 export function Notifications(props: Props) {
   // A grant belongs to exactly one scope, including while a request is in flight.
-  return <TelegramSettings key={props.scope + String(props.demo)} {...props} />;
+  return <TelegramSettings key={props.scope} {...props} />;
 }
 
-function TelegramSettings({ scope, demo, superuser, salons, choose }: Props) {
+function TelegramSettings({ scope, superuser, salons, choose }: Props) {
   const [connection, setConnection] = useState<Connection>();
   const [logs, setLogs] = useState<Delivery[]>([]);
   const [error, setError] = useState("");
   const [rev, refresh] = useState(0);
   const [network, setNetwork] = useState(false);
-  const assigned = demo ? undefined : authApi.getUser()?.telegram_role;
+  const user = authApi.getUser();
+  const assigned = user?.telegram_role;
   const [role, setRole] = useState<Role>(assigned || "admin");
   const [invite, setInvite] = useState<Invite>();
   const [busy, setBusy] = useState(false);
   const salonId = new URLSearchParams(scope).get("tenant_id");
   const salon = salons.find((x) => x.id === salonId);
   const suffix = scope ? "?" + scope : "";
-  const showPicker = superuser;
-  const canInvite = Boolean((scope && salon) || network);
+  const showPicker = superuser && !assigned;
+  const canInvite = !superuser || Boolean((scope && salon) || network);
   const roleKeys = (Object.keys(roles) as Role[]).filter((key) =>
     assigned ? key === assigned : !network || key === "owner" || key === "support",
   );
 
   useEffect(() => {
-    if (demo) return;
     let mounted = true,
       loading = false;
     async function load() {
@@ -356,10 +250,10 @@ function TelegramSettings({ scope, demo, superuser, salons, choose }: Props) {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", load);
     };
-  }, [demo, suffix, rev, invite]);
+  }, [suffix, rev, invite]);
 
   async function create() {
-    if (demo || !canInvite || busy) return;
+    if (!canInvite || busy) return;
     if (network && !window.confirm("Получатель увидит уведомления всех салонов сети. Создать приглашение?"))
       return;
     setBusy(true);
@@ -368,7 +262,12 @@ function TelegramSettings({ scope, demo, superuser, salons, choose }: Props) {
         method: "POST",
         body: JSON.stringify({ network, role }),
       });
+      const url = new URL(data.url);
+      if (url.origin !== "https://t.me" || !url.searchParams.has("start")) {
+        throw new Error("Ссылка Telegram недоступна");
+      }
       setInvite(data);
+      if (assigned) location.assign(url.href);
     } catch (e) {
       toast.error(errorMessage(e));
     } finally {
@@ -377,7 +276,6 @@ function TelegramSettings({ scope, demo, superuser, salons, choose }: Props) {
   }
   async function disconnect(target: Target) {
     if (
-      demo ||
       busy ||
       !window.confirm("Отключить «" + target.label + "» от рассылки «" + roles[target.role][0] + "»?")
     )
@@ -404,141 +302,155 @@ function TelegramSettings({ scope, demo, superuser, salons, choose }: Props) {
             <div>
               <h2>Telegram</h2>
               <div className="muted text-sm">
-                {demo
-                  ? "Демонстрация без отправки"
-                  : connection?.bot_username
-                    ? "@" + connection.bot_username
-                    : connection?.enabled
-                      ? "Бот недоступен"
-                      : connection
-                        ? "Бот отключён"
-                        : error
-                          ? "Нет связи"
-                          : "Проверка подключения…"}
+                {error ? (
+                  "Нет связи"
+                ) : connection?.bot_username ? (
+                  <span className="flex items-center gap-1">
+                    <CircleCheck size={14} className="text-emerald-600" />@{connection.bot_username} · Бот
+                    подключён
+                  </span>
+                ) : connection?.enabled ? (
+                  "Бот недоступен"
+                ) : connection ? (
+                  "Бот отключён"
+                ) : (
+                  "Проверка подключения…"
+                )}
               </div>
             </div>
           </div>
-          {!demo && (
-            <button className="outlineBtn" onClick={() => refresh((x) => x + 1)}>
-              <RefreshCw size={15} />
-              Обновить
-            </button>
-          )}
+          <button className="outlineBtn" onClick={() => refresh((x) => x + 1)}>
+            <RefreshCw size={15} />
+            Обновить
+          </button>
         </div>
         {error && (
           <p role="alert" className="err mb-4">
             {error}
           </p>
         )}
-        <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1.3fr)_minmax(320px,1fr)]">
-          <div className="min-w-0 space-y-4 text-sm">
-            {showPicker && (
-              <div className="form">
-                <label>
-                  Салон
-                  <select
-                    aria-label="Салон для уведомлений"
-                    value={salonId || ""}
-                    disabled={busy}
-                    onChange={(event) => choose(event.target.value)}
-                  >
-                    <option value="">Выберите салон</option>
-                    {salons.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                {!scope && (
-                  <button
-                    disabled={busy}
-                    className="link flex items-center gap-1.5 self-start"
-                    onClick={() => {
-                      setNetwork(!network);
-                      setInvite(undefined);
-                      setRole(network ? "admin" : "owner");
-                    }}
-                  >
-                    <ShieldCheck size={16} />
-                    {network ? "Отменить сетевой доступ" : "Настроить доступ ко всей сети"}
-                  </button>
-                )}
-              </div>
-            )}
-            {network && (
-              <p className="rounded-lg bg-amber-50 p-3 text-amber-900">
-                Сетевой доступ охватывает все салоны. Для владельца одного салона выберите его в списке.
-              </p>
-            )}
-            <div>
-              <h3 className="mb-2 text-base font-semibold">
-                {canInvite ? "Роль получателя" : "Кто получит уведомления"}
-              </h3>
-              <p className="muted">
-                Управляющий и владелец получат замечание, если смена его не приняла и камера всё ещё фиксирует
-                нарушение.
-              </p>
-            </div>
-            <div className="grid gap-2" role="group" aria-label="Роль получателя">
-              {roleKeys.map((key) => {
-                const [title, when, about] = roles[key];
-                const selected = role === key;
-                return (
-                  <button
-                    key={key}
-                    aria-pressed={selected}
-                    disabled={busy || !!invite}
-                    onClick={() => setRole(key)}
-                    className={
-                      "w-full rounded-xl border p-3 text-left transition-colors " +
-                      (selected ? "border-blue-400 bg-blue-50/70" : "border-slate-200 hover:bg-slate-50")
-                    }
-                  >
-                    <span className="row">
-                      <strong className="flex items-center gap-2">
-                        {selected ? (
-                          <CircleCheck size={16} className="text-blue-600" />
-                        ) : (
-                          <Radio size={16} className="text-slate-400" />
-                        )}
-                        {title}
-                      </strong>
-                      <span className="shrink-0 text-xs text-slate-500">{when}</span>
-                    </span>
-                    <span className="muted mt-1 block pl-6 text-[13px]">
-                      {network && key === "owner"
-                        ? "Необработанные замечания всех салонов и ежедневный рейтинг сети."
-                        : about}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-            {!demo && !canInvite && <p className="muted">Выберите салон выше, чтобы создать приглашение.</p>}
-            {demo ? (
-              <p className="muted">Войдите в кабинет, чтобы пригласить получателя.</p>
-            ) : invite ? (
-              <InviteLinks invite={invite} close={() => setInvite(undefined)} />
-            ) : (
-              canInvite && (
-                <button
-                  className="cta"
-                  onClick={create}
-                  disabled={!connection?.bot_username || busy || !!error}
+        <div className="min-w-0 space-y-4 text-sm">
+          {showPicker && (
+            <div className="form">
+              <label>
+                Салон
+                <select
+                  aria-label="Салон для уведомлений"
+                  value={salonId || ""}
+                  disabled={busy}
+                  onChange={(event) => choose(event.target.value)}
                 >
-                  Создать приглашение <ArrowUpRight size={16} />
+                  <option value="">Выберите салон</option>
+                  {salons.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {!scope && (
+                <button
+                  disabled={busy}
+                  className="link flex items-center gap-1.5 self-start"
+                  onClick={() => {
+                    setNetwork(!network);
+                    setInvite(undefined);
+                    setRole(network ? "admin" : "owner");
+                  }}
+                >
+                  <ShieldCheck size={16} />
+                  {network ? "Отменить сетевой доступ" : "Настроить доступ ко всей сети"}
                 </button>
-              )
-            )}
-          </div>
-          <Sample key={role} role={role} name={salon?.name || (demo ? "Вай Тай Мытищи" : "Ваш салон")} />
+              )}
+            </div>
+          )}
+          {network && (
+            <p className="rounded-lg bg-amber-50 p-3 text-amber-900">
+              Сетевой доступ охватывает все салоны. Для владельца одного салона выберите его в списке.
+            </p>
+          )}
+          {assigned ? (
+            <div className="space-y-1 rounded-xl bg-slate-50 p-4">
+              <strong>
+                {salon?.name || user?.tenant_name} · {roles[assigned][0]}
+              </strong>
+              <p className="muted">{roles[assigned][2]}</p>
+              {assigned !== "admin" && (
+                <p className="muted">
+                  {roles[assigned][1]} после замечания бот проверит, продолжается ли нарушение и взял ли его
+                  кто-то в работу.
+                </p>
+              )}
+            </div>
+          ) : (
+            <>
+              <div>
+                <h3 className="mb-2 text-base font-semibold">Роль получателя</h3>
+                <p className="muted">
+                  Управляющий и владелец получат замечание, если смена его не приняла и камера всё ещё
+                  фиксирует нарушение.
+                </p>
+              </div>
+              <div className="grid gap-3 md:grid-cols-2" role="group" aria-label="Роль получателя">
+                {roleKeys.map((key) => {
+                  const [title, when, about] = roles[key];
+                  const selected = role === key;
+                  return (
+                    <button
+                      key={key}
+                      aria-pressed={selected}
+                      disabled={busy || !!invite}
+                      onClick={() => setRole(key)}
+                      className={
+                        "w-full rounded-xl border p-3 text-left transition-colors " +
+                        (selected ? "border-blue-400 bg-blue-50/70" : "border-slate-200 hover:bg-slate-50")
+                      }
+                    >
+                      <span className="row">
+                        <strong className="flex items-center gap-2">
+                          {selected ? (
+                            <CircleCheck size={16} className="text-blue-600" />
+                          ) : (
+                            <Radio size={16} className="text-slate-400" />
+                          )}
+                          {title}
+                        </strong>
+                        <span className="shrink-0 text-xs text-slate-500">{when}</span>
+                      </span>
+                      <span className="muted mt-1 block pl-6 text-[13px]">
+                        {network && key === "owner"
+                          ? "Необработанные замечания всех салонов и ежедневный рейтинг сети."
+                          : about}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
+          {!canInvite && <p className="muted">Выберите салон выше, чтобы создать приглашение.</p>}
+          {invite ? (
+            <InviteLinks invite={invite} personal={!!assigned} close={() => setInvite(undefined)} />
+          ) : (
+            canInvite && (
+              <button
+                className="cta"
+                onClick={create}
+                disabled={!connection?.bot_username || busy || !!error}
+              >
+                {busy ? "Подождите…" : assigned ? "Подключить Telegram" : "Создать приглашение"}
+                <ArrowUpRight size={16} />
+              </button>
+            )
+          )}
         </div>
       </section>
-      {!demo && connection && (
+      {connection && (
         <>
           <section className="sheet">
-            <h2 className="mb-3">Получатели · {connection.targets.length}</h2>
+            <h2 className="mb-3">
+              {assigned ? "Мои подключения" : "Получатели"} · {connection.targets.length}
+            </h2>
             {!connection.targets.length && (
               <p className="muted text-sm">
                 После запуска бота по приглашению здесь появится подключённый чат.

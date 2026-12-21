@@ -522,20 +522,13 @@ dialog {
   top: 8px;
   border: 1.5px solid white;
 }
-.connection,
-.preview {
+.connection {
   font-size: 12px;
   color: #577189;
   font-weight: 500;
   display: inline-flex;
   align-items: center;
   gap: 7px;
-}
-.preview {
-  border: 1px solid #dce2f0;
-  background: #eef2fa;
-  border-radius: 8px;
-  padding: 3px 8px;
 }
 .connection i,
 .level i,
@@ -700,7 +693,6 @@ dialog {
   background: linear-gradient(180deg, #0712273b, transparent 34%, transparent 45%, #050d21c7);
   z-index: 0;
 }
-.sample,
 .still,
 .unseen {
   position: absolute;
@@ -708,22 +700,6 @@ dialog {
   background-position: center;
   background-repeat: no-repeat;
   background-size: cover;
-}
-.sample {
-  background-image: url("/pilot.jpg");
-  background-size: 200% 200%;
-}
-.sample0 {
-  background-position: left top;
-}
-.sample1 {
-  background-position: right top;
-}
-.sample2 {
-  background-position: left bottom;
-}
-.sample3 {
-  background-position: right bottom;
 }
 .evidence .still {
   background-size: contain;
@@ -797,10 +773,9 @@ dialog {
 }
 .entry {
   display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(0, 1.15fr) minmax(0, 0.84fr) minmax(0, 0.54fr) minmax(
-      0,
-      0.83fr
-    ) 16px;
+  grid-template-columns:
+    minmax(0, 2fr) minmax(0, 1.15fr) minmax(0, 0.84fr) minmax(0, 0.54fr) minmax(0, 0.83fr)
+    16px;
   gap: 16px;
   align-items: center;
   padding: 13px 23px;
@@ -979,13 +954,33 @@ dialog::backdrop,
   color: var(--text-dim);
   margin-bottom: 8px;
 }
-.loginPhoto {
-  overflow: hidden;
+.salonMark {
+  border-radius: 24px;
   position: relative;
-  border-radius: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  color: white;
+  background:
+    radial-gradient(ellipse at 82% 98%, #a188fa 0%, transparent 55%),
+    radial-gradient(ellipse at -5% 5%, #51b7f9, transparent 58%),
+    linear-gradient(145deg, #2445ce, #3558e7 65%, #5656cc);
 }
-.loginPhoto .sample {
-  inset: 0 -40%;
+.salonMark svg {
+  width: 105%;
+  max-height: 88%;
+  position: absolute;
+  top: 45%;
+  transform: translateY(-50%);
+}
+.salonMark strong {
+  position: absolute;
+  bottom: 8%;
+  font:
+    600 clamp(28px, 2.4vw, 48px)/1.15 "Manrope Variable",
+    sans-serif;
+  letter-spacing: -0.04em;
 }
 .signin .cta {
   height: 46px;
@@ -1114,7 +1109,7 @@ dialog::backdrop,
     height: 100%;
     padding: 16px;
   }
-  .loginPhoto {
+  .salonMark {
     display: none;
   }
   .connection {
@@ -1150,10 +1145,6 @@ dialog::backdrop,
   .notify i {
     right: 6px;
     top: 5px;
-  }
-  .preview {
-    font-size: 10px;
-    padding: 2px 5px;
   }
   .metrics {
     gap: 9px;

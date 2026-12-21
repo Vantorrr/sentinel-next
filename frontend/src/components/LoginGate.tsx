@@ -1,10 +1,8 @@
 "use client";
 
-import { createContext, useEffect, useState, type ReactNode, type FormEvent } from "react";
+import { useEffect, useState, type ReactNode, type FormEvent } from "react";
 import { authApi, req, type UserInfo } from "@/lib/api";
 import { ArrowRight, KeyRound, Mail, Send, CheckCircle2 } from "lucide-react";
-
-export const Preview = createContext(false);
 
 export function Brand() {
   return (
@@ -24,30 +22,19 @@ export function Brand() {
 }
 
 export default function LoginGate({ children }: { children: ReactNode }) {
-  const [mode, setMode] = useState<"demo" | "user" | "login" | null>(null);
-  const [key, setKey] = useState(false);
+  const [mode, setMode] = useState<"user" | "login" | null>(null);
+  const [key, setKey] = useState(true);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [welcome, showWelcome] = useState<UserInfo>();
   useEffect(() => {
-    const local =
-      process.env.NODE_ENV === "development" &&
-      !process.env.NEXT_PUBLIC_API_URL &&
-      ["localhost", "127.0.0.1"].includes(location.hostname);
-    const preview = new URLSearchParams(location.search).has("demo");
     const login = () => {
       authApi.logout();
       location.reload();
     };
     const init = () => {
-      if (new URLSearchParams(location.search).has("key")) {
-        setKey(true);
-        setMode("login");
-      } else {
-        setMode(
-          authApi.isAuthenticated() ? "user" : preview || (local && !location.search) ? "demo" : "login",
-        );
-      }
+      const explicitKey = new URLSearchParams(location.search).has("key");
+      setMode(!explicitKey && authApi.isAuthenticated() ? "user" : "login");
     };
     queueMicrotask(init);
     window.addEventListener("sentinel:auth-required", login);
@@ -67,7 +54,7 @@ export default function LoginGate({ children }: { children: ReactNode }) {
       </div>
     );
   if (welcome) return <ConnectTelegram user={welcome} done={() => showWelcome(undefined)} />;
-  if (mode !== "login") return <Preview.Provider value={mode === "demo"}>{children}</Preview.Provider>;
+  if (mode === "user") return children;
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const fd = new FormData(e.currentTarget);
@@ -96,7 +83,7 @@ export default function LoginGate({ children }: { children: ReactNode }) {
           <h1>Вход в кабинет</h1>
           <p>Видеонаблюдение и контроль сервиса</p>
           <div className="seg">
-            {[false, true].map((k) => (
+            {[true, false].map((k) => (
               <button
                 type="button"
                 className={k === key ? "on" : ""}
@@ -143,21 +130,9 @@ export default function LoginGate({ children }: { children: ReactNode }) {
             {busy ? "Проверяем…" : "Войти"}
             <ArrowRight size={17} />
           </button>
-          <button
-            type="button"
-            className="link"
-            onClick={() => {
-              authApi.logout();
-              setMode("demo");
-            }}
-          >
-            Открыть демоверсию
-          </button>
         </form>
       </section>
-      <div className="loginPhoto">
-        <div className="sample sample0" />
-      </div>
+      <SalonMark />
     </main>
   );
 }
@@ -213,9 +188,29 @@ function ConnectTelegram({ user, done }: { user: UserInfo; done: () => void }) {
           </button>
         </div>
       </section>
-      <div className="loginPhoto">
-        <div className="sample sample0" />
-      </div>
+      <SalonMark />
     </main>
+  );
+}
+
+function SalonMark() {
+  return (
+    <div className="salonMark" aria-hidden="true">
+      <svg viewBox="-320 -320 640 640" fill="none" stroke="white" strokeWidth="1.15">
+        {Array.from({ length: 8 }, (_, i) => (
+          <g key={i} transform={`rotate(${i * 45})`}>
+            {Array.from({ length: 19 }, (_, j) => (
+              <path
+                key={j}
+                strokeOpacity={0.28 + j * 0.022}
+                transform={`rotate(${j * 0.68}) scale(${1 - j * 0.028})`}
+                d="M0 0 C-30 -54 -120 -126 0 -276 C120 -126 30 -54 0 0Z"
+              />
+            ))}
+          </g>
+        ))}
+      </svg>
+      <strong>Вай Тай</strong>
+    </div>
   );
 }

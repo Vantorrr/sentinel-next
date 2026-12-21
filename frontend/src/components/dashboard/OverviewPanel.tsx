@@ -282,7 +282,7 @@ export function Remarks({
             <button key={item.id} className="entry" onClick={() => select(item)}>
               <div className="what">
                 <span className="thumb">
-                  <Picture sample={item.sample} path={item.snapshot_url} />
+                  <Picture path={item.snapshot_url} />
                 </span>
                 <div>
                   <strong>{item.title || item.description || item.type}</strong>
@@ -411,9 +411,9 @@ export function Review({
           {new Date(item.created_at).toLocaleString("ru", { timeZone: timezone })}
         </small>
       </div>
-      {item.snapshot_url || item.sample != null ? (
+      {item.snapshot_url ? (
         <div className="evidence">
-          <Picture sample={item.sample} path={item.snapshot_url} />
+          <Picture path={item.snapshot_url} />
         </div>
       ) : (
         <p className="muted">Снимок недоступен или срок хранения истёк.</p>
@@ -483,22 +483,22 @@ export function Report({
   stats,
   trend,
   period,
-  salons,
+
   all,
-  demo,
+
   superuser,
 }: {
   stats?: Stats;
   trend: Stats["daily"];
   period: string;
-  salons: Salon[];
+
   all: Camera[];
-  demo: boolean;
+
   superuser: boolean;
 }) {
   const [ranking, setRanking] = useState<(Stats & { name: string; tenant_id: string })[]>([]);
   useEffect(() => {
-    if (!superuser || demo) return;
+    if (!superuser) return;
     let active = true;
     req<typeof ranking>("/analytics/redbook/ranking?" + period)
       .then((x) => {
@@ -508,9 +508,9 @@ export function Report({
     return () => {
       active = false;
     };
-  }, [period, demo, superuser]);
+  }, [period, superuser]);
   if (!stats) return null;
-  const list = demo ? salons.map((s) => ({ ...stats, name: s.name, tenant_id: s.id })) : ranking;
+
   return (
     <>
       <div className="sheet form">
@@ -553,11 +553,11 @@ export function Report({
       {superuser && (
         <div className="sheet form">
           <h2>Рейтинг салонов</h2>
-          {list.map((x) => (
+          {ranking.map((x) => (
             <div className="row" key={x.tenant_id}>
               {x.name}
               <strong>
-                {all.some((c) => c.tenant_id === x.tenant_id && covered(c)) || (x.total && !demo)
+                {all.some((c) => c.tenant_id === x.tenant_id && covered(c)) || x.total
                   ? x.score + " / 100"
                   : "Нет данных"}
               </strong>
