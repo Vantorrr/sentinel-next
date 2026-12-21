@@ -6,11 +6,17 @@ Production-grade, event-driven AI system for salons and retail: analyzes live vi
 
 ---
 
+## Salon pilot
+
+[Подключение салона и приёмка](docs/PILOT.md) · [Камеры и квоты](docs/HIK_SNAPSHOT_PILOT.md) · [Красная книга](docs/RED_BOOK_AI.md) · [Telegram](docs/TELEGRAM_PILOT.md)
+
+Hik-Connect OpenAPI cameras use scheduled JPEG captures, YOLO and elapsed time in calibrated zones. Continuous streams can use ByteTrack. Run one backend process for this pilot. Mount persistent storage at `/app/data/evidence` and apply migrations through revision 009.
+
 ## Architecture
 
 ```
   RTSP / Hik-Connect cameras ──▶  Pipeline Manager (per-camera)
-  (100+ sources)                  ┌─────────────────────────┐
+  (one process)                  ┌─────────────────────────┐
                                   │ PyAV Hardware Decode     │
                                   │ YOLOv11 (MPS/CUDA/CPU)  │
                                   │ ByteTrack Tracking       │
@@ -31,7 +37,7 @@ Production-grade, event-driven AI system for salons and retail: analyzes live vi
                      │
             ┌────────▼──────────────────────────┐
             │  FastAPI WS Gateway + REST API     │
-            │  /ws/events → Next.js 15 PWA       │
+            │  /ws/events → Next.js 16 PWA       │
             │    - Real-time feed & heatmaps     │
             │    - AI chat (text + voice)        │
             │    - Zone management               │
@@ -54,7 +60,7 @@ Production-grade, event-driven AI system for salons and retail: analyzes live vi
 | **Alerts** | Telegram Bot API |
 | **Database** | PostgreSQL 16 + SQLAlchemy async |
 | **Event Bus** | Redis pub/sub |
-| **Frontend** | Next.js 15 · Tailwind v4 · Three.js |
+| **Frontend** | Next.js 16 · Tailwind v4 · Three.js |
 | **State** | Zustand · WebSocket real-time |
 | **Charts** | Recharts · Framer Motion |
 | **Infra** | Docker Compose · Nginx · Railway |
@@ -89,7 +95,7 @@ npm run dev
 
 Open [http://localhost:3000](http://localhost:3000)
 
-Default login: `admin@sentinel.ai` / `admin`
+For a new database, set a private `BOOTSTRAP_ADMIN_PASSWORD` before first startup for `admin@sentinel.ai`. Existing logins are retained.
 
 ---
 
@@ -166,7 +172,7 @@ Railway runs `alembic upgrade head` on every deploy automatically (see `Dockerfi
    HIKCONNECT_REGION=ru
    ```
 2. Или войдите через админ-панель → Настройка платформы → Hik-Connect (email + пароль)
-3. Импорт камеры делает пользователь салона, не суперадмин
+3. Новый канал назначает суперадмин в разделе «Камеры» с выбором салона.
 4. Смотрите статус: «ждём кадр» / «нет маршрута». LIVE появляется только вместе с кадром
 5. Диагностика без секретов: `GET /api/v1/cameras/{id}/diagnostics`
 
@@ -282,13 +288,13 @@ Cameras → Zones tab → "+ Добавить зону" → configure polygon, t
    ```
 7. Перезапустите backend
 
-### Подключение салона:
+### Подключение салона
 
-1. В админ-панели → карточка салона → раздел «Telegram»
-2. Скопируйте команду `/start <api_key>`
-3. Откройте вашего бота в Telegram
-4. Отправьте скопированную команду
-5. Готово — алерты (отсутствие персонала, подозрительная активность, нарушения зон) приходят в Telegram
+Откройте «Салоны и доступы», выберите салон и нажмите Telegram. Создайте приглашение для смены, управляющего, владельца или техподдержки. Каждая ссылка одноразовая и действует 10 минут. Никогда не отправляйте ключ салона в чат.
+
+- [Подключение камер и ограничения при масштабировании](docs/HIK_SNAPSHOT_PILOT.md)
+- [Каталог проверок Красной книги](docs/RED_BOOK_AI.md)
+- [Telegram, эскалации и диагностика](docs/TELEGRAM_PILOT.md)
 
 ### AI ключи
 
@@ -325,7 +331,7 @@ Cameras → Zones tab → "+ Добавить зону" → configure polygon, t
 | `/api/v1/analytics/summaries` | GET | LLM narratives |
 | `/api/v1/chat/` | POST | AI Q&A |
 | `/api/v1/admin/tenants` | GET/POST | Manage tenants |
-| `/api/v1/admin/telegram` | PUT | Set Telegram chat |
+| `/api/v1/notifications/invites` | POST | Create single-use Telegram invitation |
 | `/ws/events` | WS | Real-time event stream |
 | `/api/v1/chat/ws` | WS | AI chat stream |
 | `/health` | GET | Health check |
@@ -381,7 +387,7 @@ sentinel-next/
 │   └── pyproject.toml
 ├── frontend/
 │   └── src/
-│       ├── app/                 # Next.js 15 App Router
+│       ├── app/                 # Next.js 16 App Router
 │       ├── components/
 │       │   ├── LoginGate.tsx
 │       │   ├── admin/AdminPanel.tsx
