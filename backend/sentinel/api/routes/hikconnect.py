@@ -78,11 +78,12 @@ def _device_row_openapi(device: HikOpenDevice) -> dict:
 def _logical_hik_channel(channel: int) -> int:
     """Map a Hikvision ISAPI stream id to the camera number.
 
-    Camera 1 is stream 101 (main) and 102 (sub). Camera N is N01 / N02.
-    The app-client snapshot path requests ``/ISAPI/Streaming/channels/{channel}/picture``,
-    so 101 is the same picture as imported channel 1.
+    The id is ``camera * 100 + stream``. Camera 1 is 101 (main), 102 (sub),
+    and 103 (third). Any other stream suffix is the same camera. The app-client
+    snapshot path requests ``/ISAPI/Streaming/channels/{channel}/picture``, so
+    103 is the same picture as imported channel 1.
     """
-    if channel >= 101 and channel % 100 in (1, 2):
+    if channel >= 101 and channel % 100 != 0:
         return channel // 100
     return channel
 

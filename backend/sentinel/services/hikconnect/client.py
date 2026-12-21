@@ -514,12 +514,16 @@ class HikConnectClient:
 
     async def get_snapshot_jpeg(self, serial: str, channel: int = 1) -> bytes | None:
         """Grab a JPEG via cloud ISAPI proxy (works without HLS subscription)."""
-        # NVR IP channels often use StreamingProxy; try both
+        # NVR IP channels often use StreamingProxy; try both.
+        # A raw id such as 103 is camera 1 stream 3, so it is not a fallback
+        # for a caller who asked for camera 103. Only a plain camera number
+        # may use /channels/{n}/picture.
         paths = [
             f"GET /ISAPI/Streaming/channels/{channel}01/picture",
             f"GET /ISAPI/ContentMgmt/StreamingProxy/channels/{channel * 100 + 1}/picture",
-            f"GET /ISAPI/Streaming/channels/{channel}/picture",
         ]
+        if channel < 101 or channel % 100 == 0:
+            paths.append(f"GET /ISAPI/Streaming/channels/{channel}/picture")
         for path in paths:
             try:
                 resp = await self.isapi(serial, path, channel=channel)

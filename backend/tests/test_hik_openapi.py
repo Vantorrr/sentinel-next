@@ -894,12 +894,12 @@ async def test_snapshot_of_another_salon_is_forbidden(monkeypatch: pytest.Monkey
     with pytest.raises(HTTPException) as denied:
         await hik_routes.hikconnect_snapshot("SER", 1, other, owned)
     assert denied.value.status_code == 403
-    # ISAPI 101/102 are camera 1, not a different unassigned channel.
-    for alias in (101, 102):
+    # 101/102/103 and any other stream suffix are camera 1.
+    for alias in (101, 102, 103, 199):
         with pytest.raises(HTTPException) as aliased:
             await hik_routes.hikconnect_snapshot("SER", alias, other, owned)
         assert aliased.value.status_code == 403
-    shot = await hik_routes.hikconnect_snapshot("SER", 101, owner, owned)
+    shot = await hik_routes.hikconnect_snapshot("SER", 103, owner, owned)
     assert shot.body == JPEG
     stored_as_stream = _Rows([_Owned("salon-a", ezviz_channel=101)])
     with pytest.raises(HTTPException) as stored_alias:
@@ -923,6 +923,39 @@ async def test_snapshot_of_another_salon_is_forbidden(monkeypatch: pytest.Monkey
     shot = await hik_routes.hikconnect_snapshot(" SER ", 1, owner, owned)
     assert shot.body == JPEG
     assert seen == ["SER"]
+
+
+@pytest.mark.asyncio
+async def test_isapi_snapshot_skips_raw_stream_id_of_another_camera():
+    """Channel 103 is camera 1 stream 3. Do not also request that raw id for camera 103."""
+    from sentinel.services.hikconnect.client import HikConnectClient
+
+    client = HikConnectClient("user@example.com", "password", "ru")
+    seen: list[str] = []
+
+    class _Response:
+        headers = {"content-type": "application/json"}
+        content = b'{"error":1}'
+
+        def json(self) -> dict[str, int]:
+            return {"error": 1}
+
+    async def isapi(
+        serial: str,
+        api_data: str,
+        channel: int = 1,
+        api_key: str = "100044",
+    ) -> _Response:
+        assert serial == "SER"
+        assert channel == 103
+        seen.append(api_data)
+        return _Response()
+
+    client.isapi = isapi  # type: ignore[method-assign]
+    assert await client.get_snapshot_jpeg("SER", 103) is None
+    assert any(path.endswith("/channels/10301/picture") for path in seen)
+    assert not any(path.endswith("/channels/103/picture") for path in seen)
+    await client.close()
 
 
 @pytest.mark.asyncio
