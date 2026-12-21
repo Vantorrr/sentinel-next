@@ -76,9 +76,20 @@ Multi-tenant AI surveillance SaaS. Central server + edge agents in salons. 120+ 
 - Stream URL: `POST /v3/streaming/previewParam` (HLS, requires cloud subscription on device)
 - Session refresh: `PUT /v3/apigateway/login` with `refreshSessionId`
 - JWT session valid ~24h, auto-refreshable
-- `api/routes/hikconnect.py` — `/hikconnect/connect`, `/hikconnect/cameras`, `/hikconnect/import`, `/hikconnect/refresh/{id}`
+- `api/routes/hikconnect.py` — `/hikconnect/connect`, `/hikconnect/cameras`, `/hikconnect/import`, `/hikconnect/refresh/{id}`, `/hikconnect/devices`, `/hikconnect/snapshot/{serial}`
 - Frontend: Камеры → Добавить → Hik-Connect Cloud → login or auto-discover from account
 - Verified: 3 devices (Ленинградка, Бабушкинская, Мытищи), 10 cameras total
+
+## Hik-Connect for Teams OpenAPI (HCCGW)
+
+- Preferred automatically when `HIK_APP_KEY` and `HIK_APP_SECRET` are set. App login stays for HLS when they are empty.
+- `services/hikconnect/openapi.py` — token cache (refresh before `expireTime`, follow `areaDomain`), paginated devices and cameras, JPEG snapshot.
+- Base URL: `HIK_API_BASE_URL` (default `https://hikcentralconnectru.com`)
+- Token: `POST /api/hccgw/platform/v1/token/get` with `appKey` / `secretKey`. Later calls send `Token`.
+- Devices: `POST /api/hccgw/resource/v1/devices/get`
+- Cameras: `POST /api/hccgw/resource/v1/areas/cameras/get`
+- Snapshot: `POST /api/hccgw/resource/v1/device/capturePic` → download URL, require JPEG `ffd8ff`. `isEncrypted=1` or a `hike` header is an error (disable NVR stream encryption). `OPEN000555` is an NVR timeout.
+- Routes: `GET /hikconnect/devices`, `GET /hikconnect/cameras`, `GET /hikconnect/snapshot/{serial}`
 
 ## Config (env vars)
 
@@ -87,4 +98,5 @@ Multi-tenant AI surveillance SaaS. Central server + edge agents in salons. 120+ 
 - `SECRET_KEY` — JWT signing + superadmin API key
 - `TELEGRAM_BOT_TOKEN` — Telegram alerts (empty = disabled)
 - `HIKCONNECT_EMAIL`, `HIKCONNECT_PASSWORD`, `HIKCONNECT_REGION` — Hik-Connect login (default region: ru)
+- `HIK_APP_KEY`, `HIK_APP_SECRET`, `HIK_API_BASE_URL` — Teams OpenAPI (HCCGW). Both key and secret switch listing and snapshots to OpenAPI.
 - `DEMO_MODE` — synthetic camera

@@ -266,6 +266,25 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception as exc:
         logger.warning("Failed to load cameras from DB: {}", exc)
 
+    # Teams OpenAPI (app key) is preferred for device lists and JPEG snapshots.
+    # The app login below remains for HLS import when only email/password is set.
+    if cfg.HIK_APP_KEY and cfg.HIK_APP_SECRET:
+        try:
+            from sentinel.services.hikconnect.openapi import get_or_create_hik_openapi_client
+
+            openapi = get_or_create_hik_openapi_client()
+            if openapi is not None:
+                await openapi.warmup()
+                logger.opt(colors=True).info(
+                    "📹 <green>Hik-Connect OpenAPI</green> connected ({})",
+                    openapi.base_url,
+                )
+        except Exception as exc:
+            logger.warning(
+                "Hik-Connect OpenAPI token failed: {} — listing and snapshots retry on demand",
+                exc,
+            )
+
     # Auto-init Hik-Connect if credentials configured
     ezviz_refresh_task: asyncio.Task[None] | None = None
     if cfg.HIKCONNECT_EMAIL and cfg.HIKCONNECT_PASSWORD:
@@ -308,6 +327,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         tasks_to_cancel.append(ezviz_refresh_task)
     await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
     await manager.shutdown()
+    try:
+        from sentinel.services.hikconnect.openapi import aclose_hik_openapi_client
+
+        await aclose_hik_openapi_client()
+    except Exception as exc:
+        logger.debug("Hik OpenAPI close: {}", exc)
     await bus.disconnect()
     logger.info("👋 Stopped.")
 

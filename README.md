@@ -170,6 +170,25 @@ Railway runs `alembic upgrade head` on every deploy automatically (see `Dockerfi
 4. Смотрите статус: «ждём кадр» / «нет маршрута». LIVE появляется только вместе с кадром
 5. Диагностика без секретов: `GET /api/v1/cameras/{id}/diagnostics`
 
+### Hik-Connect for Teams OpenAPI (снимки без ПК в салоне)
+
+Когда у аккаунта Teams есть app key, сервер сам ходит в HCCGW. Регистратор остаётся в салоне, отдельный компьютер рядом с ним не нужен: список устройств и живой JPEG приходят из облака.
+
+```
+HIK_APP_KEY=<app key from Hik-Connect for Teams>
+HIK_APP_SECRET=<app secret>
+HIK_API_BASE_URL=https://hikcentralconnectru.com
+```
+
+Если заданы и ключ, и секрет, список устройств, камер и JPEG идут через OpenAPI, даже когда рядом настроен логин приложения. Логин приложения по-прежнему нужен для импорта HLS.
+
+* `POST /api/hccgw/platform/v1/token/get` — токен кэшируется и обновляется до `expireTime`. `areaDomain` из ответа становится базовым URL.
+* `GET /api/v1/hikconnect/devices` — регистраторы (`serialNo`, имя, online).
+* `GET /api/v1/hikconnect/cameras` — каналы.
+* `GET /api/v1/hikconnect/snapshot/{serial}?channel=1` — JPEG (`ffd8ff`).
+
+Шифрование потока на NVR (`isEncrypted=1` или заголовок `hike`) не является снимком: отключите шифрование видео на регистраторе и повторите запрос. Таймаут устройства возвращается как `OPEN000555`.
+
 Официальный RTSP Hikvision: `rtsp://<user>:<password>@<host>:554/Streaming/Channels/101` (основной поток) и `102` (дополнительный). Канал 2 — `201`/`202`. Логин и пароль — от устройства, не от приложения. Телефонный P2P Hik-Connect этот URL не заменяет. ISAPI — локальный интерфейс устройства; облачный портал пользователя — [hik-connect.com](https://www.hik-connect.com/). Проброс RTSP снаружи описан у Hikvision: порт 554 (или свой RTSP-порт) должен быть маршрутизирован на регистратор.
 
 ### Вариант 1: Локальная сеть (Sentinel + камера в одной сети)
