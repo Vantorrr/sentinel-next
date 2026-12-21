@@ -4,12 +4,15 @@ import "@fontsource-variable/manrope";
 import "./globals.css";
 import "./console.css";
 import "./onboarding.css";
+import "./mobile.css";
+import "./mobile-cameras.css";
+import "./mobile-overview.css";
+import "./mobile-notifications.css";
 
 import { WsProvider } from "@/components/providers/WsProvider";
 import { ToastProvider } from "@/components/providers/ToastProvider";
 import LoginGate from "@/components/LoginGate";
 import { PwaRegistration } from "@/components/PwaRegistration";
-import { InstallPrompt } from "@/components/InstallPrompt";
 
 export const metadata: Metadata = {
   title: "Sentinel · Контроль сервиса",
@@ -17,15 +20,17 @@ export const metadata: Metadata = {
   manifest: "/manifest.json",
   appleWebApp: {
     capable: true,
-    statusBarStyle: "black-translucent",
+    statusBarStyle: "default",
     title: "Sentinel",
   },
 };
 
 export const viewport: Viewport = {
-  themeColor: "#f6f7fb",
+  themeColor: "#ffffff",
   width: "device-width",
   initialScale: 1,
+  viewportFit: "cover",
+  interactiveWidget: "resizes-content",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
@@ -40,7 +45,6 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           <WsProvider>
             <ToastProvider />
             {children}
-            <InstallPrompt />
           </WsProvider>
         </LoginGate>
       </body>

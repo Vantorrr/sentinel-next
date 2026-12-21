@@ -1198,19 +1198,6 @@ dialog::backdrop,
   .cameraWall {
     grid-template-columns: 1fr;
   }
-  .cameraBlock:has(.link) .cameraWall {
-    display: flex;
-    overflow-x: auto;
-    scroll-snap-type: x mandatory;
-    scrollbar-width: none;
-  }
-  .cameraBlock:has(.link) .lens {
-    flex: 0 0 86%;
-    scroll-snap-align: start;
-  }
-  .cameraBlock .lens:only-child {
-    flex: 0 0 100%;
-  }
   h2 {
     font-size: 18px;
   }

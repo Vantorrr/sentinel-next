@@ -53,10 +53,36 @@ export function ChatDrawer(props: Props) {
 }
 
 function Assistant({ onClose, tenantId }: Props) {
+  const drawer = useRef<HTMLElement>(null);
   const [book, setBook] = useState<Book>();
   const [mode, setMode] = useState<Mode>("auto");
   const [unavailable, setUnavailable] = useState(false);
   const reduceMotion = useReducedMotion();
+  useEffect(() => {
+    // On mobile the keyboard can pan and shrink the visible area without changing 100dvh.
+    const viewport = window.visualViewport;
+    if (!viewport) return;
+    let frame = 0;
+    function measure() {
+      const panel = drawer.current;
+      if (!viewport || !panel || Math.abs(viewport.scale - 1) > 0.01 || !viewport.height) return;
+      panel.style.top = `${viewport.offsetTop}px`;
+      panel.style.height = `${viewport.height}px`;
+      panel.classList.toggle("chatKeyboardOpen", window.innerHeight - viewport.height > 100);
+    }
+    function update() {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(measure);
+    }
+    update();
+    viewport.addEventListener("resize", update);
+    viewport.addEventListener("scroll", update);
+    return () => {
+      cancelAnimationFrame(frame);
+      viewport.removeEventListener("resize", update);
+      viewport.removeEventListener("scroll", update);
+    };
+  }, []);
   useEffect(() => {
     const controller = new AbortController();
     chatApi.bookStatus(tenantId, controller.signal).then(
@@ -80,15 +106,15 @@ function Assistant({ onClose, tenantId }: Props) {
         <Dialog.Overlay className="fixed inset-0 z-50 bg-slate-950/25" />
         <Dialog.Content asChild>
           <motion.aside
+            ref={drawer}
             initial={reduceMotion ? false : { x: "100%" }}
             animate={{ x: 0 }}
             transition={{ duration: 0.22, ease: "easeOut" }}
-            className="fixed right-0 top-0 z-50 flex h-dvh w-full max-w-[474px] flex-col bg-white shadow-2xl outline-none sm:rounded-l-3xl"
-            style={{ paddingTop: "env(safe-area-inset-top)", paddingBottom: "env(safe-area-inset-bottom)" }}
+            className="chatDrawer fixed right-0 top-0 z-50 flex h-dvh w-full max-w-[474px] flex-col bg-white shadow-2xl outline-none sm:rounded-l-3xl"
           >
             <header className="shrink-0 border-b border-slate-200 px-4 py-4 sm:px-6 sm:py-5">
               <div className="row">
-                <div className="flex items-center gap-2.5">
+                <div className="chatHeading flex items-center gap-2.5">
                   <span className="grid size-10 place-items-center rounded-xl bg-indigo-50 text-indigo-600">
                     <Sparkles size={21} />
                   </span>
@@ -103,7 +129,7 @@ function Assistant({ onClose, tenantId }: Props) {
               </Dialog.Description>
               {enabled && (
                 <div
-                  className="mt-4 grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1"
+                  className="chatModes mt-4 grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1"
                   role="group"
                   aria-label="Режим вопросов"
                 >
@@ -125,7 +151,7 @@ function Assistant({ onClose, tenantId }: Props) {
                 </div>
               )}
               {!tenantId && !enabled && (
-                <p className="mt-3 text-sm text-slate-600">
+                <p className="chatHint mt-3 text-sm text-slate-600">
                   Для поиска по Красной книге выберите салон в меню.
                 </p>
               )}
@@ -320,7 +346,9 @@ function Conversation({
   const [recording, setRecording] = useState(false);
   const request = useRef<AbortController | null>(null);
   const speech = useRef<Recognition | null>(null);
+  const log = useRef<HTMLDivElement>(null);
   const latest = useRef<HTMLDivElement>(null);
+  const shown = useRef("");
 
   useEffect(() => () => request.current?.abort(), []);
   useEffect(() => {
@@ -332,7 +360,18 @@ function Conversation({
     };
   }, [active, mode]);
   useEffect(() => {
-    if (active) latest.current?.scrollIntoView({ block: "start" });
+    const container = log.current;
+    const turn = latest.current;
+    const revision = `${turns.length}:${!!pending}`;
+    if (!active || !container || !turn || shown.current === revision) return;
+    shown.current = revision;
+    // Only the conversation scrolls. A long question should not hide the start of the reply.
+    const reply = turn.querySelector<HTMLElement>("article, [role=status]");
+    const top =
+      reply && reply.offsetTop - turn.offsetTop > container.clientHeight / 2
+        ? reply.offsetTop - Math.min(48, container.clientHeight / 5)
+        : turn.offsetTop - 16;
+    container.scrollTop = Math.max(0, top);
   }, [pending, turns.length, active]);
 
   async function ask(raw: string) {
@@ -399,9 +438,10 @@ function Conversation({
   return (
     <div className={active ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
       <div
+        ref={log}
         role="log"
         aria-label={book ? "Диалог по книге" : "Вопросы ассистенту"}
-        className="flex-1 space-y-6 overflow-y-auto overscroll-contain bg-slate-50/60 p-4 sm:p-6"
+        className="relative min-h-0 flex-1 space-y-6 overflow-y-auto overscroll-contain bg-slate-50/60 p-4 sm:p-6"
       >
         {!turns.length && !pending && <Welcome mode={mode} book={book} ask={ask} />}
         {turns.map(({ question, reply }, i) => (
@@ -435,6 +475,7 @@ function Conversation({
         <div className="flex items-end gap-1 rounded-2xl border border-slate-300 p-1.5 focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-100">
           <textarea
             rows={1}
+            enterKeyHint="send"
             maxLength={4000}
             autoComplete="off"
             disabled={!!pending}
@@ -468,7 +509,7 @@ function Conversation({
             <ArrowUp size={21} />
           </button>
         </div>
-        <p className="mt-2 text-center text-xs text-slate-500">
+        <p className={`mt-2 text-center text-xs text-slate-500 ${recording ? "" : "chatHint"}`}>
           {recording
             ? "Слушаю. Проверьте текст перед отправкой."
             : book

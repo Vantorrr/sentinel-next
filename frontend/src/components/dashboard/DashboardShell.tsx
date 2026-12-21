@@ -1,6 +1,6 @@
 "use client";
 import { useState, useCallback, useEffect, useMemo, useRef } from "react";
-import { Bell, CalendarDays, ChevronDown, Menu, RefreshCw } from "lucide-react";
+import { Bell, CalendarDays, ChevronDown, Menu, RefreshCw, Sparkles } from "lucide-react";
 import toast from "react-hot-toast";
 import { adminApi, authApi, camerasApi, errorMessage, req, type Camera, type TenantSummary } from "@/lib/api";
 import {
@@ -16,7 +16,7 @@ import {
 } from "@/lib/pilot";
 import { useSentinelStore } from "@/lib/store";
 
-import { Sidebar, type Tab, nav } from "./Sidebar";
+import { MobileTabs, Sidebar, type Tab, nav } from "./Sidebar";
 import { CameraGrid } from "./CameraGrid";
 import { Metrics, Remarks, Review, Report } from "./OverviewPanel";
 import { Settings } from "./Settings";
@@ -81,7 +81,25 @@ export function DashboardShell() {
   const [limit, setLimit] = useState(100),
     [filter, setFilter] = useState("");
   const auto = useRef(false),
-    main = useRef<HTMLElement>(null);
+    main = useRef<HTMLElement>(null),
+    content = useRef<HTMLDivElement>(null);
+  const salonName = salons.find((s) => s.id === salon)?.name || (salon ? "Салон" : "Все салоны");
+  useEffect(() => {
+    if (!mobile) return;
+    const wide = window.matchMedia("(min-width: 1081px)");
+    const reset = () => {
+      if (wide.matches) setMobile(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) setMobile(false);
+    };
+    wide.addEventListener("change", reset);
+    document.addEventListener("keydown", escape);
+    return () => {
+      wide.removeEventListener("change", reset);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [mobile]);
   const connected = useSentinelStore((s) => s.wsConnected);
   const lastEvent = useSentinelStore((s) => s.events.find((e) => e.payload?.incident_id)?.id);
   const scope = salon ? "tenant_id=" + encodeURIComponent(salon) : "";
@@ -94,6 +112,14 @@ export function DashboardShell() {
     scope;
   const key = period + "-" + limit;
   const reload = useCallback(() => refresh((x) => x + 1), []);
+  function top() {
+    main.current?.scrollTo(0, 0);
+    content.current?.scrollTo(0, 0);
+  }
+  function openChat() {
+    setMobile(false);
+    setChat(true);
+  }
   const go = (id: Tab) => {
     if (id !== "admin" && new URLSearchParams(location.search).has("admin"))
       history.replaceState(null, "", "/");
@@ -105,9 +131,10 @@ export function DashboardShell() {
     setTab(id);
     setMobile(false);
     setFilter("");
-    main.current?.scrollTo(0, 0);
+    top();
   };
   function choose(id: string) {
+    top();
     if (inviteSalon || setup) history.replaceState(null, "", "/");
     setSetup("");
     setInitialCamera("");
@@ -251,15 +278,18 @@ export function DashboardShell() {
         unread={unread}
         open={mobile}
         close={() => setMobile(false)}
-        ask={() => setChat(true)}
+        ask={openChat}
       />
-      <main className="workspace" ref={main}>
+      <main className="workspace" ref={main} inert={mobile}>
         <div className="page">
           <header className="head">
             <button aria-label="Меню" className="hamb" onClick={() => setMobile(true)}>
               <Menu />
             </button>
-            <h1>{nav[tab][0]}</h1>
+            <div className="screenTitle">
+              <h1>{nav[tab][0]}</h1>
+              <small>{salonName}</small>
+            </div>
             <span className="connection">
               <i className={connected ? "ok" : "off"} />
               {connected ? "Лента в сети" : "Подключаем ленту"}
@@ -268,6 +298,14 @@ export function DashboardShell() {
               {showDate && (
                 <label className="datepick">
                   <CalendarDays size={17} />
+                  <b className="mobileDate">
+                    {today === day
+                      ? "Сегодня"
+                      : new Date(day + "T12:00").toLocaleDateString("ru", {
+                          day: "numeric",
+                          month: "short",
+                        })}
+                  </b>
                   <span>
                     {today === day && <em>Сегодня, </em>}
                     {new Date(day + "T12:00").toLocaleDateString("ru", { day: "numeric", month: "long" })}
@@ -278,8 +316,17 @@ export function DashboardShell() {
                     aria-label="Выбрать дату"
                     value={day}
                     max={today}
-                    onClick={(e) => e.currentTarget.showPicker?.()}
-                    onChange={(e) => setDate(e.target.value === today ? "" : e.target.value)}
+                    onClick={(e) => {
+                      try {
+                        e.currentTarget.showPicker?.();
+                      } catch {
+                        /* Use the native date control. */
+                      }
+                    }}
+                    onChange={(e) => {
+                      top();
+                      setDate(e.target.value === today ? "" : e.target.value);
+                    }}
                   />
                 </label>
               )}
@@ -287,146 +334,158 @@ export function DashboardShell() {
                 <Bell size={20} />
                 {unread > 0 && <i />}
               </button>
-            </div>
-          </header>
-          {directoryError && (
-            <div className="notice err" role="alert">
-              Не удалось обновить список салонов. <button onClick={reload}>Повторить</button>
-            </div>
-          )}
-          {error && (
-            <div role="alert" className="notice err">
-              Не удалось обновить данные. {error.slice(0, 120)}
-              <button onClick={reload}>
-                <RefreshCw size={17} />
-                Повторить
+              <button className="mobileAsk" aria-label="AI-ассистент" onClick={openChat}>
+                <Sparkles size={21} />
               </button>
             </div>
-          )}
-          <ErrorBoundary>
-            {superuser && setupSalon && setup === salon && (
-              <SalonSetup
-                key={setup}
-                tenant={setupSalon}
-                cameras={cams}
-                go={go}
-                leave={() => {
-                  choose("");
-                  go("admin");
-                }}
-                tab={tab}
-                reload={reload}
-              />
+          </header>
+          <div className="pageScroll" ref={content}>
+            {directoryError && (
+              <div className="notice err" role="alert">
+                Не удалось обновить список салонов. <button onClick={reload}>Повторить</button>
+              </div>
             )}
-            <div className="bodyStack" key={tab + salon}>
-              {tab === "overview" && (
-                <Metrics
-                  stats={stats}
-                  trend={trend || []}
-                  rows={rows}
-                  cams={cams}
-                  go={go}
-                  historical={day !== today}
-                />
-              )}
-              {["overview", "cameras"].includes(tab) && (
-                <CameraGrid
+            {error && (
+              <div role="alert" className="notice err">
+                Не удалось обновить данные. {error.slice(0, 120)}
+                <button onClick={reload}>
+                  <RefreshCw size={17} />
+                  Повторить
+                </button>
+              </div>
+            )}
+            <ErrorBoundary>
+              {superuser && setupSalon && setup === salon && (
+                <SalonSetup
+                  key={setup}
+                  tenant={setupSalon}
                   cameras={cams}
-                  compact={tab === "overview"}
-                  full={() => go("cameras")}
-                  salons={salons}
-                  salon={salon}
-                  reload={reload}
-                  timezone={timezone}
-                  admin={superuser}
-                  ready={!!stats}
-                  onZones={(id) => {
-                    setInitialCamera(id);
-                    go("zones");
-                    reload();
+                  go={go}
+                  leave={() => {
+                    choose("");
+                    go("admin");
                   }}
+                  tab={tab}
+                  reload={reload}
                 />
               )}
-              {(tab === "overview" || tab === "alerts") && (
-                <>
-                  <Remarks
-                    compact={tab === "overview"}
+              <div className="bodyStack" key={tab + salon}>
+                {tab === "overview" && (
+                  <Metrics
+                    stats={stats}
+                    trend={trend || []}
                     rows={rows}
                     cams={cams}
-                    salons={salons}
-                    timezone={timezone}
-                    select={pick}
-                    full={() => go("alerts")}
-                    filter={filter}
-                    setFilter={setFilter}
-                    ready={!!stats}
+                    go={go}
+                    historical={day !== today}
                   />
-                  {tab === "alerts" && rows.length === limit && limit < 500 && (
-                    <button className="outlineBtn" onClick={() => setLimit(limit + 100)}>
-                      Показать ещё
-                    </button>
-                  )}
-                </>
-              )}
-              {tab === "analytics" && (
-                <>
-                  <Report stats={stats} trend={trend || []} period={period} all={all} superuser={superuser} />
-                  {!superuser && (
-                    <details className="sheet">
-                      <summary>Посещения и сводки</summary>
-                      <AnalyticsPanel />
-                    </details>
-                  )}
-                </>
-              )}
-              {(tab === "book" || tab === "schedule" || tab === "notifications") && (
-                <Settings
-                  tab={tab}
-                  scope={scope}
-                  setPlan={(p) => {
-                    setPlan(p);
-                    reload();
-                  }}
-                  canEdit={canEdit}
-                  cameras={cams}
-                  salons={salons}
-                  choose={choose}
-                  superuser={superuser}
-                />
-              )}
-              {tab === "zones" && (
-                <ZonesPanel
-                  salon={salon}
-                  cameras={cams}
-                  canEdit={canEdit}
-                  initialCamera={initialCamera}
-                  onSaved={reload}
-                />
-              )}
-              {tab === "events" && (
-                <div className="h-[75vh]">
-                  <EventFeed />
-                </div>
-              )}
-              {tab === "persons" && <PersonsPanel />}
-              {tab === "heatmap" && <HeatmapView />}
-              {tab === "admin" && superuser && (
-                <AdminPanel
-                  tenants={directory || []}
-                  cameras={all}
-                  ready={!!directory && !!loaded}
-                  start={startSetup}
-                  refresh={reload}
-                  openSalon={(id, tab) => {
-                    choose(id);
-                    go(tab);
-                  }}
-                />
-              )}
-            </div>
-          </ErrorBoundary>
+                )}
+                {["overview", "cameras"].includes(tab) && (
+                  <CameraGrid
+                    cameras={cams}
+                    compact={tab === "overview"}
+                    full={() => go("cameras")}
+                    salons={salons}
+                    salon={salon}
+                    reload={reload}
+                    timezone={timezone}
+                    admin={superuser}
+                    ready={!!stats}
+                    onZones={(id) => {
+                      setInitialCamera(id);
+                      go("zones");
+                      reload();
+                    }}
+                  />
+                )}
+                {(tab === "overview" || tab === "alerts") && (
+                  <>
+                    <Remarks
+                      compact={tab === "overview"}
+                      rows={rows}
+                      cams={cams}
+                      salons={salons}
+                      timezone={timezone}
+                      select={pick}
+                      full={() => go("alerts")}
+                      filter={filter}
+                      setFilter={setFilter}
+                      ready={!!stats}
+                    />
+                    {tab === "alerts" && rows.length === limit && limit < 500 && (
+                      <button className="outlineBtn" onClick={() => setLimit(limit + 100)}>
+                        Показать ещё
+                      </button>
+                    )}
+                  </>
+                )}
+                {tab === "analytics" && (
+                  <>
+                    <Report
+                      stats={stats}
+                      trend={trend || []}
+                      period={period}
+                      all={all}
+                      superuser={superuser}
+                    />
+                    {!superuser && (
+                      <details className="sheet">
+                        <summary>Посещения и сводки</summary>
+                        <AnalyticsPanel />
+                      </details>
+                    )}
+                  </>
+                )}
+                {(tab === "book" || tab === "schedule" || tab === "notifications") && (
+                  <Settings
+                    tab={tab}
+                    scope={scope}
+                    setPlan={(p) => {
+                      setPlan(p);
+                      reload();
+                    }}
+                    canEdit={canEdit}
+                    cameras={cams}
+                    salons={salons}
+                    choose={choose}
+                    superuser={superuser}
+                  />
+                )}
+                {tab === "zones" && (
+                  <ZonesPanel
+                    salon={salon}
+                    cameras={cams}
+                    canEdit={canEdit}
+                    initialCamera={initialCamera}
+                    onSaved={reload}
+                  />
+                )}
+                {tab === "events" && (
+                  <div className="h-[75vh]">
+                    <EventFeed />
+                  </div>
+                )}
+                {tab === "persons" && <PersonsPanel />}
+                {tab === "heatmap" && <HeatmapView />}
+                {tab === "admin" && superuser && (
+                  <AdminPanel
+                    tenants={directory || []}
+                    cameras={all}
+                    ready={!!directory && !!loaded}
+                    start={startSetup}
+                    refresh={reload}
+                    openSalon={(id, tab) => {
+                      choose(id);
+                      go(tab);
+                    }}
+                  />
+                )}
+              </div>
+            </ErrorBoundary>
+          </div>
         </div>
       </main>
+      <MobileTabs active={tab} go={go} unread={unread} open={mobile} menu={() => setMobile(true)} />
       {picked && (
         <Review
           item={rows.find((x) => x.id === picked.id) ?? picked}

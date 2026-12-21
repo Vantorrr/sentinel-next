@@ -121,9 +121,9 @@ function Recipient({
   );
   return (
     <li className="flex flex-col gap-3 py-4 text-sm lg:flex-row lg:items-center lg:justify-between">
-      <div className="min-w-0 break-words">
+      <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-2">
-          <strong>{target.label}</strong> · {roles[target.role][0]}
+          <strong className="min-w-0">{target.label}</strong> · {roles[target.role][0]}
           {connected && (
             <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
               <CircleCheck size={14} />
@@ -260,7 +260,7 @@ function Journal({ logs, targets }: { logs: Delivery[]; targets: Target[] }) {
   const [limit, setLimit] = useState(8);
   const labels = new Map(targets.map((t) => [t.id, t.label]));
   return (
-    <section className="sheet">
+    <section className="sheet telegramSheet">
       <div className="row mb-3 flex-wrap">
         <h2>Журнал доставки</h2>
         <span className="muted text-xs">Время вашего устройства</span>
@@ -291,7 +291,7 @@ function Journal({ logs, targets }: { logs: Delivery[]; targets: Target[] }) {
                 {kinds[log.kind] || log.kind}
                 {log.alert_id ? " №" + log.alert_id : ""}
               </div>
-              <div className="muted break-words text-xs">
+              <div className="muted text-xs">
                 {log.target_id ? labels.get(log.target_id) || "Сетевой чат" : "Получатель отключён"}
               </div>
             </div>
@@ -466,13 +466,13 @@ function TelegramSettings({ scope, superuser, salons, choose }: Props) {
   }
   return (
     <>
-      <section className="sheet">
+      <section className="sheet telegramSheet">
         <div className="row mb-5 flex-wrap">
-          <div className="flex items-center gap-3">
+          <div className="flex min-w-0 items-center gap-3">
             <span className="grid size-10 shrink-0 place-items-center rounded-full bg-sky-500 text-white">
               <Send size={20} />
             </span>
-            <div>
+            <div className="min-w-0">
               <h2>Telegram</h2>
               <div className="muted text-sm">
                 {error ? (
@@ -579,7 +579,7 @@ function TelegramSettings({ scope, superuser, salons, choose }: Props) {
                         (selected ? "border-blue-400 bg-blue-50/70" : "border-slate-200 hover:bg-slate-50")
                       }
                     >
-                      <span className="row">
+                      <span className="row telegramRole">
                         <strong className="flex items-center gap-2">
                           {selected ? (
                             <CircleCheck size={16} className="text-blue-600" />
@@ -620,7 +620,7 @@ function TelegramSettings({ scope, superuser, salons, choose }: Props) {
       </section>
       {connection && (
         <>
-          <section className="sheet">
+          <section className="sheet telegramSheet">
             <h2 className="mb-3">
               {assigned ? "Мои подключения" : "Получатели"} · {connection.targets.length}
             </h2>

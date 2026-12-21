@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   BookOpen,
   Check,
+  ChevronDown,
   ChevronRight,
   CircleAlert,
   ClipboardCheck,
@@ -74,8 +75,10 @@ export function Metrics({
   const open = rows.filter((x) => x.status === "new" || x.status === "acknowledged").length;
   const response = trend.flatMap((x) => (x.avg_response_seconds == null ? [] : [x.avg_response_seconds]));
   const prev = trend.at(-2)?.score;
+  const reaction = duration(stats?.avg_response_seconds);
+  const analyzed = cams.filter((c) => c.analysis_active).length;
   return (
-    <section className="metrics" aria-label="Сводка">
+    <section className="metrics overviewMetrics" aria-label="Сводка" aria-busy={!stats}>
       <button className="metric blue" onClick={() => go("book")}>
         <div>
           <span className="mini">
@@ -101,7 +104,7 @@ export function Metrics({
             "Оценка за день"
           )}
         </span>
-        <svg className="scoreRing" viewBox="0 0 68 68" aria-hidden="true">
+        <svg className="scoreRing" data-empty={score === null} viewBox="0 0 68 68" aria-hidden="true">
           <circle cx="34" cy="34" r="28" fill="none" stroke="#eaf0ff" strokeWidth="7" />
           <circle
             cx="34"
@@ -132,11 +135,14 @@ export function Metrics({
           </span>
           Замечания
         </div>
-        <strong>{stats?.total ?? "—"}</strong>
+        <strong data-long={(stats?.total ?? 0) > 9999}>{stats?.total ?? "—"}</strong>
         <span>
-          {stats?.critical ? (
+          {!stats ? (
+            "Загрузка…"
+          ) : stats.critical ? (
             <>
-              <b className="err">{stats.critical} критич.</b> из {stats.total}
+              <b className="err">{stats.critical} критич.</b>
+              <span className="hidden md:inline"> из {stats.total}</span>
             </>
           ) : (
             "Без критичных"
@@ -151,7 +157,7 @@ export function Metrics({
           </span>
           Время реакции
         </div>
-        <strong>{duration(stats?.avg_response_seconds)}</strong>
+        <strong data-long={reaction.length > 6}>{reaction}</strong>
         <span>В среднем, мин:сек</span>
         <Sparkline values={response} color="#8965ef" uid="reaction" />
       </button>
@@ -162,16 +168,22 @@ export function Metrics({
           </span>
           Камеры онлайн
         </div>
-        <strong>
+        <strong data-long={cams.length >= 100}>
           {stats ? online : "—"}
           <small> / {cams.length}</small>
         </strong>
         <span>
-          {!cams.length
-            ? "Нет камер"
-            : online > 0
-              ? "ИИ работает · " + cams.filter((c) => c.analysis_active).length + " из " + cams.length
-              : "Снимки не поступают"}
+          {!stats ? "Загрузка…" : !cams.length ? "Нет камер" : online > 0 ? (
+            <>
+              <span className="md:hidden">Анализ · {analyzed} из {cams.length}</span>
+              <span className="hidden md:inline">ИИ работает · {analyzed} из {cams.length}</span>
+            </>
+          ) : (
+            <>
+              <span className="md:hidden">Нет снимков</span>
+              <span className="hidden md:inline">Снимки не поступают</span>
+            </>
+          )}
         </span>
         <div className="bars" aria-hidden="true">
           {Array.from({ length: Math.min(cams.length, 12) }, (_, i) => (
@@ -225,22 +237,24 @@ function Episode({ item, zone, compact = false }: { item: Remark; zone: string; 
   const ended = item.ended_at ? "С " + at(item.ended_at) + " ИИ больше не подтверждает нарушение" : null;
   if (compact)
     return (
-      <small className="text-slate-600">
+      <small className="remarkObservation text-slate-600">
         {item.ended_at
           ? "С " + at(item.ended_at) + " нет подтверждений ИИ"
           : seen || "Нет данных о подтверждениях ИИ"}
       </small>
     );
   return (
-    <section className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm">
+    <section className="reviewObservation rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm">
       <h3 className="mb-1 flex items-center gap-2 font-semibold">
         <Video size={16} aria-hidden /> Наблюдение ИИ
       </h3>
       {seen && <p>{seen}</p>}
       {ended && <p>{ended}.</p>}
       {!seen && !ended && <p>Нет данных о последних подтверждениях.</p>}
-      {ended && (item.status === "new" || item.status === "acknowledged" || item.status === "disputed") && (
-        <p className="muted mt-1 text-xs">Перед закрытием замечания проверьте, что произошло.</p>
+      {(item.status === "new" || item.status === "acknowledged" || item.status === "disputed") && (
+        <p className={"muted mt-1 text-xs" + (ended ? "" : " md:hidden")}>
+          Перед закрытием замечания проверьте, что произошло.
+        </p>
       )}
     </section>
   );
@@ -284,12 +298,13 @@ export function Remarks({
             .includes(query.toLowerCase()),
       );
   return (
-    <section className="sheet ledger">
+    <section className="sheet ledger remarkList" aria-busy={!ready}>
       {compact ? (
         <div className="row ledgerHead">
           <h2>Последние замечания</h2>
-          <button className="link" onClick={full}>
-            Все замечания
+          <button className="link" aria-label="Все замечания" onClick={full}>
+            <span className="md:hidden">Все</span>
+            <span className="hidden md:inline">Все замечания</span>
             <ChevronRight size={16} />
           </button>
         </div>
@@ -304,8 +319,12 @@ export function Remarks({
               onChange={(e) => search(e.target.value)}
             />
           </label>
-          <label>
+          <label className="remarkFilter">
             <Filter size={15} />
+            <span className="md:hidden" aria-hidden>
+              {filter === "new" ? "Новые" : statuses[filter as Status] || "Все статусы"}
+            </span>
+            <ChevronDown className="md:hidden" size={15} />
             <select aria-label="Статус" value={filter} onChange={(e) => setFilter(e.target.value)}>
               <option value="">Все статусы</option>
               {Object.entries(statuses).map(([v, n]) => (
@@ -315,7 +334,9 @@ export function Remarks({
               ))}
             </select>
           </label>
-          <label>
+          <label className="remarkFilter">
+            <span className="md:hidden" aria-hidden>{severity[level] || "Важность"}</span>
+            <ChevronDown className="md:hidden" size={15} />
             <select aria-label="Важность" value={level} onChange={(e) => setLevel(e.target.value)}>
               <option value="">Любая важность</option>
               {Object.entries(severity).map(([v, n]) => (
@@ -345,19 +366,22 @@ export function Remarks({
                   <span className="thumb">
                     <Picture path={item.snapshot_url} />
                   </span>
-                  <div className="min-w-0 wrap-anywhere">
+                  <div className="remarkText min-w-0 wrap-anywhere">
                     <strong>{item.title || item.description || item.type}</strong>
-                    <small>
+                    <small className="remarkZone">
                       {item.zone_name || cams.find((x) => x.id === item.camera_id)?.name || item.camera_id}
                     </small>
                     {isTimer(item) && <Episode item={item} zone={zone} compact />}
                   </div>
                 </div>
                 <span className="where wrap-anywhere">
-                  {salon?.name || "Мой салон"}
+                  <span className="remarkSalon">{salon?.name || "Мой салон"}</span>
                   {item.escalated_level > 0 && (
-                    <small className="mt-1 block text-[11px] text-slate-600">
-                      {escalation(item.escalated_level)}
+                    <small className="remarkEscalation mt-1 block text-[11px] text-slate-600">
+                      <span className="hidden md:inline">{escalation(item.escalated_level)}</span>
+                      <span className="md:hidden" aria-label={escalation(item.escalated_level)}>
+                        {item.escalated_level === 1 ? "Управляющий" : item.escalated_level === 2 ? "Владелец" : escalation(item.escalated_level)}
+                      </span>
                     </small>
                   )}
                 </span>
@@ -417,7 +441,7 @@ export function Modal({
       aria-label={title}
     >
       <div className="form">
-        <div className="row">
+        <div className="row dialogBar">
           <h2>{title}</h2>
           <button className="square" onClick={close} aria-label="Закрыть">
             <X size={20} />
@@ -560,7 +584,7 @@ export function Review({
   const question = item.remark_code && timerQuestions[item.remark_code];
   return (
     <Modal title={item.title || "Замечание №" + item.id} close={close}>
-      <div className="row flex-wrap">
+      <div className="reviewMeta row flex-wrap">
         <small>{salon?.name || "Мой салон"}</small>
         <small>
           Создано{" "}
@@ -573,7 +597,7 @@ export function Review({
         </small>
       </div>
       {timer && <Episode item={item} zone={zone} />}
-      <section className="space-y-1 text-sm">
+      <section className="reviewDecision space-y-1 text-sm">
         <div className="row flex-wrap">
           <strong>Разбор замечания</strong>
           <ReviewStatus item={item} />
@@ -585,13 +609,13 @@ export function Review({
         {item.resolved_at && <p>Решение принято в {localTime(item.resolved_at, item.created_at, zone)}</p>}
       </section>
       {item.snapshot_url ? (
-        <div className="evidence">
+        <div className="reviewEvidence evidence">
           <Picture path={item.snapshot_url} />
         </div>
       ) : (
         <p className="muted">Снимок недоступен или срок хранения истёк.</p>
       )}
-      <div>
+      <div className="reviewDescription">
         <strong>
           {item.zone_name || camera?.name} · {severity[item.severity]}
         </strong>
@@ -599,12 +623,12 @@ export function Review({
         <p>{item.description}</p>
       </div>
       {item.vlm_verdict && (
-        <p className="muted">
+        <p className="reviewVisual muted">
           Визуальная проверка · {item.vlm_verdict.reason}{" "}
           {item.vlm_verdict.confidence != null && Math.round(item.vlm_verdict.confidence * 100) + "%"}
         </p>
       )}
-      <div className="notice">
+      <div className="notice reviewSource">
         <strong>{item.chapter}</strong> {item.source_ref}
         <p>{item.action}</p>
         <small>
@@ -625,7 +649,7 @@ export function Review({
       )}
       {canEdit && actions.length ? (
         <>
-          <label>
+          <label className="reviewComment">
             Комментарий
             <textarea
               rows={2}
@@ -635,7 +659,7 @@ export function Review({
               onChange={(e) => setNote(e.target.value)}
             />
           </label>
-          <div className="actions">
+          <div className="actions reviewActions" data-status={item.status}>
             {actions.map((s, i) => (
               <button
                 key={s}
@@ -650,7 +674,7 @@ export function Review({
           </div>
         </>
       ) : (
-        <p>{note}</p>
+        <p className="reviewNote">{note}</p>
       )}
     </Modal>
   );
@@ -690,7 +714,7 @@ export function Report({
 
   return (
     <>
-      <div className="sheet form">
+      <div className="sheet form overviewTrend">
         <h2>Динамика за 14 дней</h2>
         <p className="muted">Показаны дни с учтёнными замечаниями. Под столбцами — среднее время реакции.</p>
         <div className="chart">
@@ -705,7 +729,7 @@ export function Report({
           {!trend.length && <p className="muted">Пока нет данных</p>}
         </div>
       </div>
-      <div className="grid gap-4 md:grid-cols-2">
+      <div className="overviewBreakdown grid gap-4 md:grid-cols-2">
         <div className="sheet form">
           <h2>Замечания по главам</h2>
           {Object.entries(stats.chapters).map(([chapter, n]) => (
@@ -728,7 +752,7 @@ export function Report({
         </div>
       </div>
       {superuser && (
-        <div className="sheet form">
+        <div className="sheet form overviewRanking">
           <h2>Рейтинг салонов</h2>
           {ranking.map((x) => (
             <div className="row" key={x.tenant_id}>

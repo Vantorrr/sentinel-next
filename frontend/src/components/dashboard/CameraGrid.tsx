@@ -29,7 +29,7 @@ import {
 import { clock, type Salon } from "@/lib/pilot";
 import toast from "react-hot-toast";
 import { Modal } from "./OverviewPanel";
-import { Picture } from "./Picture";
+import { PictureFrame, usePreview } from "./Picture";
 type CameraPreset = "hikvision" | "dahua" | "custom";
 const PRESETS: { id: CameraPreset; label: string; desc: string }[] = [
   { id: "hikvision", label: "Hikvision", desc: "Hik-Connect / iVMS" },
@@ -58,6 +58,131 @@ function status(cam: CameraInfo) {
     ? "Снимок не получен"
     : health[cam.stream_status || ""] || "Нет связи";
 }
+// Stream status changes on every retry. It must not move a card under a tap.
+function cameraRank(c: CameraInfo) {
+  if (/ресеп[шц]|рецеп[шц]|стойк|reception|resep|front[ -]?desk/i.test(c.name)) return 0;
+  if (/вход|entrance|vhod/i.test(c.name)) return 1;
+  if (/ожидан|waiting/i.test(c.name)) return 2;
+  return 3;
+}
+function cameraOrder(a: CameraInfo, b: CameraInfo) {
+  return (
+    cameraRank(a) - cameraRank(b) ||
+    Number(!!b.hik_serial) - Number(!!a.hik_serial) ||
+    (a.hik_channel || 0) - (b.hik_channel || 0) ||
+    a.id.localeCompare(b.id)
+  );
+}
+
+function CameraTile({
+  cam,
+  name,
+  timezone,
+  opened,
+  expand,
+  remove,
+}: {
+  cam: CameraInfo;
+  name: string;
+  timezone: string;
+  opened: boolean;
+  expand: (id: string) => void;
+  remove?: (cam: CameraInfo) => Promise<void>;
+}) {
+  const tile = useRef<HTMLButtonElement>(null);
+  const [near, setNear] = useState(() => typeof IntersectionObserver === "undefined");
+  useEffect(() => {
+    if (!tile.current || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(([entry]) => setNear(entry.isIntersecting), {
+      rootMargin: "360px 0px",
+    });
+    observer.observe(tile.current);
+    return () => observer.disconnect();
+  }, []);
+  const path = cam.last_frame_at ? "/cameras/" + encodeURIComponent(cam.id) + "/snapshot" : undefined;
+  const image = usePreview(path, cam.last_frame_at, !near && !opened);
+  const title = cam.name || cam.id;
+  const online = cam.stream_status === "online";
+  const label = image.failed && online ? (image.src ? "Предыдущий кадр" : "Нет снимка") : status(cam);
+  const problem = cam.last_error || (image.failed && "Не удалось обновить снимок в кабинете.");
+  const diagnosis = !online
+    ? "Проверка приостановлена"
+    : !cam.analysis_active && ["ready", "zones_only"].includes(cam.analysis_status || "")
+      ? "Нет свежего результата ИИ"
+      : analysis[cam.analysis_status || "starting"];
+  const note = !online
+    ? "Ждём свежий кадр. Баллы за сбой не снимаются."
+    : cam.rules_active && cam.last_rule_check_at
+      ? "Красная книга · последняя проверка " + clock(cam.last_rule_check_at, timezone, true)
+      : cam.zones_configured === false
+        ? "Чтобы проверять правила, разметьте зоны камеры."
+        : "Сейчас нет свежих проверок Красной книги.";
+  return (
+    <>
+      <button className="lens" ref={tile} aria-haspopup="dialog" onClick={() => expand(cam.id)}>
+        <PictureFrame image={image} />
+        <div className="lensInfo">
+          <span className="onlineTag">
+            <i className={online && !image.failed ? "ok" : "off"} />
+            <span>{label}</span>
+          </span>
+          <time dateTime={image.stamp}>{clock(image.stamp, timezone, true)}</time>
+        </div>
+        <div className="caption">
+          <div>
+            <strong>{title}</strong>
+            <span>{name}</span>
+          </div>
+          <Maximize size={17} />
+        </div>
+      </button>
+      {opened && (
+        <Modal wide title={title} close={() => expand("")}>
+          <div className="cameraInspect">
+            <div className="evidence">
+              <PictureFrame image={image} />
+            </div>
+            <div className="row">
+              <strong title={name}>{name}</strong>
+              <span>{label}</span>
+            </div>
+            <div className="cameraDetails muted">
+              <span>
+                {image.stamp
+                  ? "Снимок от " + new Date(image.stamp).toLocaleString("ru", { timeZone: timezone })
+                  : image.loading
+                    ? "Загрузка снимка…"
+                    : "Нет доступного снимка"}
+              </span>
+              {cam.hik_channel && (
+                <span>
+                  Канал {cam.hik_channel}
+                  {cam.poll_interval_sec && " · Интервал " + cam.poll_interval_sec + " с"}
+                </span>
+              )}
+            </div>
+            <div className={"notice cameraDiagnosis" + (problem || !online ? " err" : "")}>
+              <strong>{diagnosis}</strong>
+              <p>{note}</p>
+              {problem && (
+                <p>
+                  {problem.replace(/[.\s]+$/, "")}.{" "}
+                  {cam.retry_in_sec ? "Повтор через " + cam.retry_in_sec + " с." : ""}
+                </p>
+              )}
+            </div>
+          </div>
+          {remove && (
+            <button className="outlineBtn err" onClick={() => remove(cam)}>
+              <Trash2 size={16} /> Отключить камеру
+            </button>
+          )}
+        </Modal>
+      )}
+    </>
+  );
+}
+
 type Props = {
   cameras: CameraInfo[];
   compact: boolean;
@@ -85,22 +210,13 @@ export function CameraGrid({
   const [id, expand] = useState(""),
     [adding, add] = useState(false),
     [filter, setFilter] = useState("all");
-  const selected = cameras.find((c) => c.id === id);
-  const priority = (c: CameraInfo) => (/ресепш|рецепц/i.test(c.name) ? 2 : /ожидан/i.test(c.name) ? 1 : 0);
-  const sorted = [...cameras].sort(
-    (a, b) =>
-      Number(b.stream_status === "online") - Number(a.stream_status === "online") ||
-      Number(!!b.hik_serial) - Number(!!a.hik_serial) ||
-      priority(b) - priority(a) ||
-      (a.hik_channel || 0) - (b.hik_channel || 0),
-  );
+  const sorted = [...cameras].sort(cameraOrder);
   const list = compact
     ? sorted.slice(0, 3)
-    : sorted.filter((c) => filter === "all" || (filter === "online") === (c.stream_status === "online"));
-  const name = (c: CameraInfo) =>
-    salons.find((x) => x.id === c.tenant_id)?.name || c.location_id.split("/").pop();
-  const src = (c: CameraInfo) =>
-    c.last_frame_at ? "/cameras/" + encodeURIComponent(c.id) + "/snapshot" : undefined;
+    : sorted.filter(
+        (c) => c.id === id || filter === "all" || (filter === "online") === (c.stream_status === "online"),
+      );
+  const locations = new Map(salons.map((s) => [s.id, s]));
   async function remove(cam: CameraInfo) {
     if (!confirm("Отключить камеру «" + cam.name + "» и удалить её зоны из кабинета?")) return;
     try {
@@ -113,7 +229,7 @@ export function CameraGrid({
     }
   }
   return (
-    <section className="cameraBlock">
+    <section className={compact ? "cameraBlock cameraSummary" : "cameraBlock cameraDirectory"}>
       <div className="row sectionTitle">
         {compact ? (
           <>
@@ -131,7 +247,12 @@ export function CameraGrid({
                 ["online", "Онлайн"],
                 ["issues", "Без снимка"],
               ].map(([key, title]) => (
-                <button key={key} className={filter === key ? "on" : ""} onClick={() => setFilter(key)}>
+                <button
+                  key={key}
+                  aria-pressed={filter === key}
+                  className={filter === key ? "on" : ""}
+                  onClick={() => setFilter(key)}
+                >
                   {title}
                 </button>
               ))}
@@ -146,26 +267,23 @@ export function CameraGrid({
         )}
       </div>
       <div className="cameraWall">
-        {!ready && [0, 1, 2].map((n) => <div key={n} className="lens skeleton" />)}
-        {list.map((c) => (
-          <button className="lens" key={c.id} onClick={() => expand(c.id)}>
-            <Picture path={src(c)} stamp={c.last_frame_at} />
-            <div className="lensInfo">
-              <span className="onlineTag">
-                <i className={c.stream_status === "online" ? "ok" : "off"} />
-                {status(c)}
-              </span>
-              <time>{clock(c.last_frame_at, timezone, true)}</time>
-            </div>
-            <div className="caption">
-              <div>
-                <strong>{c.name || c.id}</strong>
-                <span>{name(c)}</span>
-              </div>
-              <Maximize size={17} />
-            </div>
-          </button>
-        ))}
+        {!ready &&
+          !list.length &&
+          [0, 1, 2].map((n) => <div key={n} className="lens skeleton" aria-hidden="true" />)}
+        {list.map((cam) => {
+          const site = locations.get(cam.tenant_id || "");
+          return (
+            <CameraTile
+              key={cam.id}
+              cam={cam}
+              name={site?.name || cam.location_id?.split("/").pop() || ""}
+              timezone={site?.timezone || timezone}
+              opened={id === cam.id}
+              expand={expand}
+              remove={admin ? remove : undefined}
+            />
+          );
+        })}
       </div>
       {ready && list.length === 0 && (
         <div className="sheet empty">
@@ -177,56 +295,6 @@ export function CameraGrid({
             </button>
           )}
         </div>
-      )}
-      {selected && (
-        <Modal wide title={selected.name} close={() => expand("")}>
-          <div className="evidence">
-            <Picture path={src(selected)} stamp={selected.last_frame_at} />
-          </div>
-          <div className="row">
-            <strong>{name(selected)}</strong>
-            <span>{status(selected)}</span>
-          </div>
-          <p className="muted">
-            {selected.last_frame_at
-              ? "Снимок от " + new Date(selected.last_frame_at).toLocaleString("ru", { timeZone: timezone })
-              : "Нет доступного снимка"}{" "}
-            {selected.hik_channel && ` · Канал ${selected.hik_channel}`}
-            {selected.hik_channel &&
-              selected.stream_status === "online" &&
-              ` · Опрос раз в ${selected.poll_interval_sec} с`}
-          </p>
-          {selected.stream_status === "online" && (
-            <div className="notice">
-              <strong>
-                {!selected.analysis_active && ["ready", "zones_only"].includes(selected.analysis_status || "")
-                  ? "Нет свежего результата ИИ"
-                  : analysis[selected.analysis_status || "starting"]}
-              </strong>
-              <p>
-                {selected.rules_active && selected.last_rule_check_at
-                  ? "Красная книга · последняя проверка " + clock(selected.last_rule_check_at, timezone, true)
-                  : selected.zones_configured === false
-                    ? "Чтобы проверять правила, разметьте зоны камеры."
-                    : "Сейчас нет свежих проверок Красной книги."}
-              </p>
-            </div>
-          )}
-          {selected.last_error && (
-            <p className="notice err">
-              {selected.last_error.replace(/[.\s]+$/, "")}.{" "}
-              {selected.retry_in_sec ? `Повтор через ${selected.retry_in_sec} с. ` : ""}
-              {selected.stream_status !== "online" &&
-                "Без свежих снимков проверка приостановлена. Баллы за сбой не снимаются."}
-            </p>
-          )}
-          {admin && (
-            <button className="outlineBtn err" onClick={() => remove(selected)}>
-              <Trash2 size={16} />
-              Отключить камеру
-            </button>
-          )}
-        </Modal>
       )}
       {adding && (
         <AddCameraModal

@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   BookOpen,
   Building2,
@@ -12,6 +12,7 @@ import {
   LayoutDashboard,
   LogOut,
   MapPinned,
+  Ellipsis,
   PanelsTopLeft,
   Scan,
   Search,
@@ -23,6 +24,7 @@ import {
   X,
 } from "lucide-react";
 import { Brand } from "../LoginGate";
+import { InstallPrompt } from "../InstallPrompt";
 import { authApi } from "@/lib/api";
 import type { Salon } from "@/lib/pilot";
 
@@ -42,6 +44,50 @@ export const nav = {
 } as const;
 export type Tab = keyof typeof nav;
 
+const primary: Tab[] = ["overview", "cameras", "alerts", "book"];
+
+export function MobileTabs({
+  active,
+  go,
+  unread,
+  open,
+  menu,
+}: Pick<Props, "active" | "go" | "unread" | "open"> & { menu: () => void }) {
+  return (
+    <nav className="mobileTabs" aria-label="Быстрый доступ" inert={open}>
+      {primary.map((id) => {
+        const [title, Icon] = nav[id];
+        return (
+          <button
+            key={id}
+            aria-label={title}
+            aria-current={active === id ? "page" : undefined}
+            onClick={() => go(id)}
+          >
+            <span>
+              <Icon size={22} />
+              {id === "alerts" && unread > 0 && <b aria-hidden>{unread > 99 ? "99+" : unread}</b>}
+            </span>
+            {id === "book" ? "Книга" : title}
+          </button>
+        );
+      })}
+      <button
+        aria-label="Меню"
+        aria-controls="sections"
+        aria-expanded={open}
+        aria-current={!primary.includes(active) ? "page" : undefined}
+        onClick={menu}
+      >
+        <span>
+          <Ellipsis size={24} />
+        </span>
+        Ещё
+      </button>
+    </nav>
+  );
+}
+
 type Props = {
   active: Tab;
   go: (tab: Tab) => void;
@@ -60,6 +106,15 @@ export function Sidebar({ active, go, salons, salon, choose, close, open, unread
     [more, setMore] = useState(false);
   const superuser = authApi.isSuperadmin();
   const user = authApi.getUser();
+  const dismiss = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const previous = document.activeElement;
+    dismiss.current?.focus({ preventScroll: true });
+    return () => {
+      if (previous instanceof HTMLElement) previous.focus({ preventScroll: true });
+    };
+  }, [open]);
   const title = salons.find((x) => x.id === salon)?.name || (superuser ? "Все салоны" : user?.tenant_name);
   const name = user?.name || user?.email || "Пользователь";
   const links = (keys: Tab[]) =>
@@ -80,11 +135,11 @@ export function Sidebar({ active, go, salons, salon, choose, close, open, unread
     });
   return (
     <>
-      {open && <button className="veil" aria-label="Закрыть меню" onClick={close} />}
-      <aside className={`side ${open ? "shown" : ""}`}>
+      {open && <button className="veil" aria-label="Скрыть панель" onClick={close} />}
+      <aside id="sections" className={`side ${open ? "shown" : ""}`} aria-label="Разделы кабинета">
         <div className="row">
           <Brand />
-          <button className="hamb" onClick={close} aria-label="Закрыть">
+          <button className="hamb" ref={dismiss} onClick={close} aria-label="Закрыть меню">
             <X />
           </button>
         </div>
@@ -146,8 +201,9 @@ export function Sidebar({ active, go, salons, salon, choose, close, open, unread
             </div>
           </>
         )}
-        <nav className="sidenav">
-          {links(["overview", "cameras", "alerts", "book", "analytics"])}
+        <nav className="sidenav" aria-label="Все разделы">
+          <div className="primaryLinks">{links(primary)}</div>
+          {links(["analytics"])}
           <hr />
           {links(["notifications", "zones", "schedule"])}
 
@@ -168,6 +224,7 @@ export function Sidebar({ active, go, salons, salon, choose, close, open, unread
             <Sparkles size={18} />
             AI-ассистент
           </button>
+          <InstallPrompt />
           <button
             className="profile"
             title="Выйти"
