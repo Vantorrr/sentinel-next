@@ -10,6 +10,7 @@ import asyncio
 import math
 import os
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 from loguru import logger
@@ -349,7 +350,14 @@ class PipelineManager:
 
     def _public_row(self, cam: CameraConfig) -> dict[str, Any]:
         state = self._states.get(cam.id) or StreamState(status="offline")
+        tracker = self._zone_trackers.get(cam.id)
+        checked = tracker.last_timer_check if tracker else None
         live = state.status in {"online", "demo"} and state.frames_received > 0
+        now = time.time()
+        analyzing = bool(
+            live and state.analysis_status in {"ready", "zones_only"}
+            and state.last_analysis_ms and -5 <= now - state.last_analysis_ms / 1000 <= 30
+        )
         return {
             "id": cam.id,
             "name": cam.name,
@@ -361,9 +369,16 @@ class PipelineManager:
             "hik_team": cam.hik_team,
             "hik_serial": cam.hik_serial,
             "hik_channel": cam.hik_channel,
+            "hik_channel_online": state.hik_channel_online,
             "poll_interval_sec": cam.poll_interval_sec,
             "retry_in_sec": max(0, math.ceil(state.retry_at - time.monotonic())),
             "analysis_status": state.analysis_status,
+            "analysis_active": analyzing,
+            "rules_active": analyzing and checked is not None and -5 <= now - checked <= 30,
+            "zones_configured": tracker.active if tracker else None,
+            "last_rule_check_at": (
+                datetime.fromtimestamp(checked, UTC).isoformat() if checked is not None else None
+            ),
             "frame_width": state.frame_width,
             "frame_height": state.frame_height,
             "running": live,

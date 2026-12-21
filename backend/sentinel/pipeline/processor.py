@@ -101,6 +101,7 @@ class CameraProcessor:
             if not self.reader.config.snapshots:
                 await self._announce_first_frame()
             await self._process_frame(frame)
+            self.reader.state.last_analysis_ms = frame.timestamp_ms
             self.reader.state.analysis_status = "ready" if self.reid and self.reid.ready else "zones_only"
         except Exception as exc:
             self.reader.state.analysis_status = "error"

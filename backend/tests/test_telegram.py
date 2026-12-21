@@ -329,7 +329,11 @@ async def test_reports_distinguish_zero_penalties_from_no_data(tg, monkeypatch):
         assert "Нет данных" in summary and "100/100" not in summary
         ranking = await reports.ranking(db, tg.now)
         assert "Салон b · нет данных" in ranking
-        cameras["b"].append({"stream_status": "online", "analysis_status": "ready"})
+        cameras["b"].append({
+            "stream_status": "online", "analysis_status": "ready", "last_frame_at": tg.now.isoformat(),
+        })
+        assert "100/100" not in await reports.digest(db, b, tg.now)
+        cameras["b"][-1]["last_rule_check_at"] = tg.now.isoformat()
         summary = await reports.digest(db, b, tg.now)
         assert "100/100" in summary and "1 из 2 камер" in summary
         assert "Салон b · 100" in await reports.ranking(db, tg.now)
@@ -395,3 +399,71 @@ async def test_personal_key_removal_revokes_chat_and_unused_grant(tg, monkeypatc
     assert not await commands._report("71", "/summary")
     assert not await commands._report("72", "/summary")
     assert await commands._report("3", "/summary")  # Independent owner unaffected.
+
+
+async def test_bot_responds_when_recorder_does_not_send_pictures(monkeypatch):
+    tenant = Tenant(id="a", name="Салон", timezone="Europe/Moscow")
+    cameras = [{
+        "name": f"Вход {n}", "hik_channel": n, "stream_status": "timeout",
+        "analysis_status": "ready", "last_error": "OPEN000555 https://private.test/?token=secret",
+        "retry_in_sec": 12 + n, "last_frame_at": None,
+    } for n in range(5, 9)]
+    monkeypatch.setattr(reports, "cameras_by_salon", lambda: {"a": cameras})
+    stats = SimpleNamespace(to_dict=lambda: {
+        "total": 0, "critical": 0, "avg_response_seconds": None, "score": 100, "chapters": {},
+    })
+    monkeypatch.setattr(reports, "aggregate", AsyncMock(return_value=(stats, {})))
+    db = AsyncMock()
+    status = reports.camera_status(tenant, NOW)
+    summary = await reports.digest(db, tenant, NOW, narrative=True)
+    for result in (status, summary):
+        assert "Бот подключён" in result and "Нет ответа" not in result
+        assert "Регистратор не передал снимок · OPEN000555" in result
+        assert "автоматический повтор через 17 с" in result
+        assert "0 из 4 камер" in result and "ИИ анализирует · 0 из 4 камер" in result
+        assert "контроль приостановлен" in result and "штрафов нет" in result
+        assert "секрет" not in result and "secret" not in result and "private.test" not in result
+        assert "Последний снимок · нет данных" in result
+    assert "Канал 7" in status
+    assert "Нет данных для оценки" in summary and "100/100" not in summary
+    db.scalar.assert_not_awaited()
+
+
+def test_status_counts_only_fresh_analyzed_frames_and_uses_local_time(monkeypatch):
+    tenant = Tenant(id="a", name="Салон", timezone="Europe/Moscow")
+    cameras = [
+        {"stream_status": "online", "analysis_status": state, "last_frame_at": stamp}
+        for state, stamp in [
+            ("zones_only", (NOW - timedelta(seconds=3)).isoformat()),
+            ("unavailable", NOW), ("ready", (NOW - timedelta(seconds=31)).isoformat()),
+            ("ready", "invalid"), ("ready", None), ("ready", NOW + timedelta(hours=2)),
+        ]
+    ]
+    monkeypatch.setattr(reports, "cameras_by_salon", lambda: {"a": cameras})
+    status = reports.camera_status(tenant, NOW)
+    assert "Свежий кадр за 30 с · 2 из 6 камер" in status
+    assert "ИИ анализирует · 1 из 6 камер" in status
+    assert "ИИ недоступен" in status and "Нет свежего кадра" in status
+    assert "Последний снимок · 21.12 12:14:57" in status
+    assert "OPEN000555" not in status and "автоматический повтор" not in status
+    cameras.clear()
+    assert "Нет подключённых камер" in reports.camera_status(tenant, NOW)
+
+
+def test_connected_camera_is_distinct_from_active_redbook_and_offline(monkeypatch):
+    tenant = Tenant(id="a", name="Салон", timezone="Europe/Moscow")
+    camera = {"stream_status": "online", "last_frame_at": NOW, "analysis_status": "zones_only",
+              "zones_configured": False}
+    cameras = [
+        camera,
+        {"stream_status": "offline", "hik_channel_online": False},
+        {"stream_status": "timeout", "hik_channel_online": True, "last_error": "OPEN000555"},
+    ]
+    monkeypatch.setattr(reports, "cameras_by_salon", lambda: {"a": cameras})
+    status = reports.camera_status(tenant, NOW)
+    assert "зоны не размечены" in status and "нет свежих проверок" in status
+    assert "Канал офлайн" in status and "В сети, снимок не получен" in status
+    camera.update(zones_configured=True, last_rule_check_at=NOW - timedelta(seconds=40))
+    assert not reports.has_checks(cameras, NOW)
+    camera.update(last_rule_check_at=NOW.isoformat())
+    assert "Проверка правил · 1 из 3 камер · 12:15:00" in reports.camera_status(tenant, NOW)

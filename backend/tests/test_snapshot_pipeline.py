@@ -172,9 +172,48 @@ async def test_backoff_decode_recovery_and_fresh_frame(monkeypatch):
     assert health.await_args_list[0].args[0] == "OPEN000555"
     assert health.await_args_list[-1].args[0] is None
     assert health.await_count == 4  # repeated timeout is not a transition
+    assert cloud.channel_online_after_timeout.await_count == 2
     assert reader.state.latest_jpeg == frame.jpeg == JPEG and frame.image.shape == IMAGE.shape
     assert reader.state.status == "online" and reader.state.frames_received == 1
     assert not reader.state.retry_at
+
+
+@pytest.mark.parametrize("online", [False, True, None])
+async def test_timeout_reports_inventory_status_without_advancing_frame(monkeypatch, online):
+    cloud = AsyncMock()
+    fresh = cv2.imencode(".jpg", IMAGE + 1)[1].tobytes()
+    cloud.capture_snapshot.side_effect = [JPEG, HikOpenApiTimeoutError(), fresh]
+    cloud.channel_online_after_timeout.return_value = online
+    monkeypatch.setattr(camera, "get_or_create_hik_openapi_client", lambda team: cloud)
+    reader = CameraReader(_config())
+    health = AsyncMock()
+    monkeypatch.setattr(reader, "_report_health", health)
+    stream = reader.stream()
+    assert (await anext(stream)).jpeg == JPEG
+    cloud.channel_online_after_timeout.assert_not_awaited()
+    last_frame_at = reader.state.last_frame_at
+
+    async def delay(seconds):
+        if seconds < 60:
+            return
+        assert reader.state.frames_received == 1 and reader.state.latest_jpeg == JPEG
+        assert reader.state.last_frame_at == last_frame_at
+        error = reader.state.last_error
+        if online is False:
+            assert reader.state.status == "offline"
+            assert "Hik-Connect" in error and "OPEN000555" not in error
+            assert health.await_args.args[0] == "OFFLINE"
+        else:
+            assert reader.state.status == "timeout" and "OPEN000555" in error
+            assert ("числится онлайн" in error) == (online is True)
+            assert health.await_args.args[0] == "OPEN000555"
+
+    monkeypatch.setattr(camera.asyncio, "sleep", delay)
+    assert (await anext(stream)).jpeg == fresh
+    await stream.aclose()
+    cloud.channel_online_after_timeout.assert_awaited_once_with("TEST", 1)
+    assert reader.state.status == "online" and reader.state.frames_received == 2
+    assert not reader.state.last_error
 
 
 async def test_processor_forwards_only_trigger_frame_without_relying_on_bytetrack(monkeypatch):

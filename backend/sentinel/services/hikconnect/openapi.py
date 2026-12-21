@@ -44,6 +44,7 @@ CAPTURE_PATH = "/api/hccgw/resource/v1/device/capturePic"
 
 TOKEN_EXPIRED_CODES = frozenset({"OPEN000006", "OPEN000007"})
 DEVICE_TIMEOUT_CODE = "OPEN000555"
+INVENTORY_TTL_SECONDS = 90
 JPEG_MAGIC = b"\xff\xd8\xff"
 HIKE_MAGIC = b"hike"
 # Refresh this many seconds before expireTime so an in-flight capture still
@@ -105,7 +106,7 @@ class HikOpenCamera:
     name: str
     device_serial: str
     channel_no: int
-    online: bool
+    online: bool | None
     area_name: str = ""
 
 
@@ -163,7 +164,7 @@ class RequestBudget:
 
 
 class HikOpenApiClient:
-    """Async HCCGW client. One instance per process; token is cached on it."""
+    """Async HCCGW client. One instance per team per process."""
 
     def __init__(
         self,
@@ -191,6 +192,9 @@ class HikOpenApiClient:
         self._expire_at: float | None = None
         self._user_id = ""
         self._lock = asyncio.Lock()
+        self._inventory_lock = asyncio.Lock()
+        self._inventory_until = 0.0
+        self._inventory: dict[tuple[str, int], bool | None] = {}
         self._budget = budget or RequestBudget()
 
     @property
@@ -253,6 +257,28 @@ class HikOpenApiClient:
             cameras.append(camera)
         logger.info("Hik OpenAPI: {} cameras", len(cameras))
         return cameras
+
+    async def channel_online_after_timeout(self, serial: str, channel: int) -> bool | None:
+        """Check channel state after OPEN000555. Unknown is never evidence of offline."""
+        async with self._inventory_lock:
+            if self._now() >= self._inventory_until:
+                # All concurrent timeouts share one paginated, rate-limited lookup.
+                # Cache failures too, without carrying forward stale offline states.
+                try:
+                    cameras = await self.list_cameras()
+                except Exception as exc:
+                    logger.warning("Hik-Connect inventory unavailable: {}", type(exc).__name__)
+                    cameras = []
+                statuses: dict[tuple[str, int], bool | None] = {}
+                for camera in cameras:
+                    key = (camera.device_serial, camera.channel_no)
+                    if key in statuses and statuses[key] != camera.online:
+                        statuses[key] = None
+                    else:
+                        statuses[key] = camera.online
+                self._inventory = statuses
+                self._inventory_until = self._now() + INVENTORY_TTL_SECONDS
+            return self._inventory.get((serial.strip(), channel))
 
     async def capture_snapshot(self, device_serial: str, channel_no: int = 1) -> bytes:
         """Download one live JPEG for an NVR channel.
@@ -541,19 +567,25 @@ def _parse_camera(row: dict[str, Any]) -> HikOpenCamera | None:
         name=name,
         device_serial=serial,
         channel_no=channel,
-        online=_as_online(online_raw),
+        online=_channel_online(online_raw),
         area_name=str(area.get("name") or ""),
     )
 
 
-def _as_online(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return int(value) == 1
+def _channel_online(value: Any) -> bool | None:
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
     if isinstance(value, str):
-        return value.strip().lower() in {"1", "online", "true"}
-    return False
+        status = value.strip().lower()
+        if status in {"1", "online", "true"}:
+            return True
+        if status in {"0", "offline", "false"}:
+            return False
+    return None
+
+
+def _as_online(value: Any) -> bool:
+    return _channel_online(value) is True
 
 
 def _as_int(value: Any, default: int = 0) -> int:

@@ -59,6 +59,8 @@ class StreamState:
     latest_jpeg_at: str | None = None
     retry_at: float = 0.0
     analysis_status: str = "starting"
+    last_analysis_ms: int | None = None
+    hik_channel_online: bool | None = None
     frame_width: int | None = None
     frame_height: int | None = None
 

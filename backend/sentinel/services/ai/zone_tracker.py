@@ -136,6 +136,7 @@ class ZoneTracker:
 
     def reset(self) -> None:
         self._last: float | None = None
+        self.last_timer_check: float | None = None
         self._zone_states = {zid: ZoneState() for zid in self._zones}
         self._entries: dict[tuple[str, str], float] = {}
 
@@ -164,6 +165,7 @@ class ZoneTracker:
                 self.reset()
         self._last = now
         rules = policy["rules"] if policy is not None else {}
+        self.last_timer_check = None
         events: list[SentinelEvent] = []
         staff = []
         roles = {}
@@ -196,6 +198,8 @@ class ZoneTracker:
                     for t in staff for desk in self._desks
                 )
             absence_rule = rules.get(EMPTY_CODE, {})
+            if zone.staff_required and absence_rule.get("enabled", policy is None):
+                self.last_timer_check = now
             absence = (
                 zone.staff_required and absence_rule.get("enabled", policy is None)
                 and not on_duty and not ambiguous
@@ -217,6 +221,8 @@ class ZoneTracker:
             guests = [t for t in inside if roles[str(t.track_id)] != "staff" and not ambiguous]
             self._arrival(zone, state, guests, now, events)
             rule = rules.get(GUEST_CODE, {})
+            if rule.get("enabled", policy is None):
+                self.last_timer_check = now
             waiting = [
                 t for t in guests if rule.get("enabled", policy is None)
                 and not any(_distance(t.cx, t.cy, s.cx, s.cy) < distance for s in staff)

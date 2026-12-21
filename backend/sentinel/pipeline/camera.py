@@ -105,6 +105,7 @@ class CameraReader:
         self.state.frames_received += 1
         self.state.last_frame_at = datetime.now(timezone.utc).isoformat()
         self.state.last_error = ""
+        self.state.hik_channel_online = None
         self.state.status = "demo" if demo else "online"
         self.status = CameraStatus.DEMO if demo else CameraStatus.ONLINE
         if self.state.frames_received == 1:
@@ -177,6 +178,7 @@ class CameraReader:
         while True:
             started = time.monotonic()
             previous = self.state.status
+            cloud = None
             try:
                 cloud = get_or_create_hik_openapi_client(config.hik_team)
                 if not cloud or not config.hik_serial or not config.hik_channel:
@@ -209,6 +211,19 @@ class CameraReader:
                     "NOT_JPEG": ("offline", "Камера вернула повреждённый снимок"),
                     "STALE": ("offline", "Камера повторяет прежний снимок"),
                 }.get(code, ("offline", "Не удалось получить снимок с камеры"))
+                self.state.hik_channel_online = None
+                if code == "OPEN000555" and config.hik_serial and config.hik_channel:
+                    check = getattr(cloud, "channel_online_after_timeout", None)
+                    online = await check(config.hik_serial, config.hik_channel) if check else None
+                    self.state.hik_channel_online = online
+                    if online is False:
+                        code, status = "OFFLINE", "offline"
+                        error = f"По данным Hik-Connect канал №{config.hik_channel} не в сети"
+                    elif online is True:
+                        error = (
+                            f"OPEN000555 — канал №{config.hik_channel} числится онлайн в "
+                            "Hik-Connect, но регистратор не ответил на запрос снимка вовремя"
+                        )
                 delay = min(300, 60 * 2 ** min(failures - 1, 3))
                 changed = (status, error) != (previous, self.state.last_error)
                 self.status = CameraStatus.OFFLINE

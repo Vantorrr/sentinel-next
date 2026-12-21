@@ -14,7 +14,7 @@ from sentinel.db.models.tenant import Tenant
 from sentinel.services.analytics.redbook_stats import aggregate
 from sentinel.services.analytics.rules import is_open
 from sentinel.services.notifications.cards import STATUS, safe, utc
-from sentinel.services.notifications.outbox import queue_text
+from sentinel.services.notifications.outbox import FRESH, queue_text
 
 
 def cameras_by_salon() -> dict[str, list[dict]]:
@@ -27,30 +27,129 @@ def cameras_by_salon() -> dict[str, list[dict]]:
     return groups
 
 
-def analyzing(cameras: list[dict]) -> int:
-    return sum(
-        cam.get("stream_status") == "online" and cam.get("running", True)
-        and cam.get("analysis_status") in {"ready", "zones_only"}
-        for cam in cameras
-    )
+def _read_time(raw: str | datetime | None, now: datetime) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        stamp = utc(raw if isinstance(raw, datetime) else datetime.fromisoformat(raw))
+        return stamp if stamp <= now + timedelta(seconds=5) else None
+    except (ValueError, TypeError, OverflowError):
+        return None
 
 
-def camera_status(tenant: Tenant) -> str:
-    cameras = cameras_by_salon().get(tenant.id, [])
-    statuses = {
-        "offline": "Нет связи", "timeout": "Нет ответа",
-        "connecting": "Ждём кадр", "encrypted": "Шифрование",
-        "unreachable": "Недоступна", "online": "В сети", "demo": "Демо",
-    }
-    ready = sum(cam.get("stream_status") in ("online", "demo") for cam in cameras)
-    lines = [f"📷 <b>{safe(tenant.name)}</b> · в сети {ready}/{len(cameras)}"]
-    for camera in cameras[:12]:
-        name = camera.get("name") or camera.get("id")
-        label = statuses.get(camera.get("stream_status"), "Нет данных")
-        error = " · OPEN000555" if "OPEN000555" in str(camera.get("last_error")) else ""
-        lines.append(f"{safe(name, 44)} · {label}{error}")
+def _fresh(camera: dict, now: datetime) -> bool:
+    stamp = _read_time(camera.get("last_frame_at"), now)
+    return bool(camera.get("stream_status") == "online" and camera.get("running", True)
+                and stamp and now - stamp <= FRESH)
+
+
+def _analyzing(cam: dict, now: datetime) -> bool:
+    return (_fresh(cam, now) and cam.get("analysis_active", True)
+            and cam.get("analysis_status") in {"ready", "zones_only"})
+
+
+def _checked(cam: dict, now: datetime) -> datetime | None:
+    stamp = _read_time(cam.get("last_rule_check_at"), now)
+    if _analyzing(cam, now) and cam.get("rules_active", True) and stamp and now - stamp <= FRESH:
+        return stamp
+    return None
+
+
+def has_checks(cameras: list[dict], now: datetime) -> bool:
+    return any(_checked(cam, now) for cam in cameras)
+
+
+def _camera_lines(
+    tenant: Tenant, cameras: list[dict], now: datetime, *, details: bool,
+) -> list[str]:
+    zone = ZoneInfo(tenant.timezone)
+    lines = [f"✅ Бот подключён · {now.astimezone(zone):%H:%M} по времени салона"]
     if not cameras:
-        lines.append("Нет подключённых камер")
+        return lines + ["Нет подключённых камер. Проверьте раздел «Камеры» в кабинете."]
+    total = len(cameras)
+    fresh = sum(_fresh(cam, now) for cam in cameras)
+    active = sum(_analyzing(cam, now) for cam in cameras)
+    checks = [stamp for cam in cameras if (stamp := _checked(cam, now))]
+    lines.extend([
+        f"📷 Свежий кадр за {int(FRESH.total_seconds())} с · {fresh} из {total} камер",
+        f"ИИ анализирует · {active} из {total} камер",
+        (f"📕 Проверка правил · {len(checks)} из {total} камер · "
+         f"{max(checks).astimezone(zone):%H:%M:%S}") if checks else "📕 Сейчас нет свежих проверок правил",
+    ])
+    statuses = {
+        "offline": "Нет связи с камерой", "timeout": "Снимок не получен вовремя",
+        "connecting": "Ждём первый кадр", "encrypted": "Снимок зашифрован",
+        "unreachable": "Камера недоступна", "online": "Нет свежего кадра",
+    }
+    analysis = {
+        "ready": "ИИ работает", "zones_only": "ИИ ищет людей",
+        "starting": "ИИ запускается", "unavailable": "ИИ недоступен", "error": "Ошибка анализа",
+    }
+    timeouts = 0
+    retries = []
+    latest = None
+    for i, cam in enumerate(cameras):
+        stamp = _read_time(cam.get("last_frame_at"), now)
+        if stamp and (not latest or stamp > latest):
+            latest = stamp
+        status = cam.get("stream_status")
+        label = statuses.get(status, "Статус камеры неизвестен")
+        if _fresh(cam, now):
+            label = analysis.get(cam.get("analysis_status"), "Кадр получен, статус ИИ неизвестен")
+            if not _analyzing(cam, now) and cam.get("analysis_status") in {"ready", "zones_only"}:
+                label = "Нет свежего результата ИИ"
+            if _checked(cam, now):
+                label += " · правила проверяются"
+            elif cam.get("zones_configured") is False:
+                label += " · зоны не размечены"
+        elif "OPEN000555" in str(cam.get("last_error")):
+            timeouts += 1
+            label = ("В сети, снимок не получен" if cam.get("hik_channel_online") is True
+                     else "Таймаут снимка")
+        elif status == "offline" and cam.get("hik_channel_online") is False:
+            label = "Канал офлайн в Hik-Connect"
+        delay = cam.get("retry_in_sec")
+        if type(delay) is int and delay > 0:
+            retries.append(delay)
+        if details and i < 12:
+            channel = cam.get("hik_channel")
+            prefix = f"Канал {channel}" if type(channel) is int else f"Камера {i + 1}"
+            name = str(cam.get("name") or "")
+            if name and "://" not in name:
+                prefix += f" · {safe(name, 44)}"
+            lines.append(f"\n<b>{prefix}</b> · {label}")
+            if stamp:
+                lines.append(f"Последний снимок · {stamp.astimezone(zone):%d.%m %H:%M:%S}")
+    if details and not latest:
+        lines.append("Последний снимок · нет данных")
+    if details and total > 12:
+        lines.append(f"Ещё {total - 12} камер в кабинете.")
+    if not details:
+        lines.append(f"Последний снимок · {latest.astimezone(zone):%d.%m %H:%M:%S}"
+                     if latest else "Последний снимок · нет данных")
+    if timeouts:
+        lines.append("\n⚠️ Регистратор не передал снимок · OPEN000555")
+    if retries:
+        lines.append(f"Ближайший автоматический повтор через {min(retries)} с.")
+    elif timeouts:
+        lines.append("Система автоматически повторит запрос снимка.")
+    if fresh < total:
+        lines.append("На камерах без свежих снимков контроль приостановлен. За сбой штрафов нет.")
+        if timeouts:
+            lines.append("Проверьте изображение на регистраторе и в Hik-Connect.")
+        else:
+            lines.append("Проверьте питание камер и связь с регистратором.")
+    if active < fresh:
+        lines.append("Для камер с кадром без анализа проверьте статус ИИ в кабинете.")
+    if active and not checks:
+        lines.append("Проверьте часы работы салона, разметку зон и включённые правила.")
+    return lines
+
+
+def camera_status(tenant: Tenant, now: datetime | None = None) -> str:
+    cameras = cameras_by_salon().get(tenant.id, [])
+    lines = [f"<b>{safe(tenant.name)}</b>"]
+    lines.extend(_camera_lines(tenant, cameras, now or datetime.now(UTC), details=True))
     return "\n".join(lines)
 
 
@@ -69,6 +168,8 @@ async def incidents(db: AsyncSession, tenant: Tenant, history: bool) -> str:
                      f"{safe(alert.description or alert.type, 130)}")
     if len(lines) == 1:
         lines.append("Замечаний нет")
+        if not has_checks(cameras_by_salon().get(tenant.id, []), datetime.now(UTC)):
+            lines.append("Сейчас нет свежих проверок правил. Состояние камер и ИИ — /status.")
     return "\n".join(lines)
 
 
@@ -77,7 +178,7 @@ async def digest(db: AsyncSession, tenant: Tenant, now: datetime, narrative: boo
     today = (await aggregate(db, start, now, tenant.id))[0].to_dict()
     yesterday = (await aggregate(db, start - timedelta(days=1), start, tenant.id))[0].to_dict()
     cameras = cameras_by_salon().get(tenant.id, [])
-    active = analyzing(cameras)
+    active = has_checks(cameras, now)
     response = today["avg_response_seconds"]
     score = "Нет данных для оценки"
     if today["total"] or active:
@@ -87,14 +188,15 @@ async def digest(db: AsyncSession, tenant: Tenant, now: datetime, narrative: boo
             score += f" ({diff:+d} ко вчерашнему дню)"
     lines = [
         f"📕 <b>{safe(tenant.name)}</b> · {start:%d.%m}",
-        f"Сейчас в анализе {active} из {len(cameras)} камер" if cameras else "Нет подключённых камер",
+        *_camera_lines(tenant, cameras, now, details=False),
+        "",
         score,
         f"Замечаний {today['total']} · критичных {today['critical']}",
         f"Средняя реакция {response:.0f} с" if response is not None else "Нет данных о реакции",
     ]
     lines.extend(f"• {safe(chapter or 'Без главы')} · {count}"
                  for chapter, count in list(today["chapters"].items())[:8])
-    if narrative:
+    if narrative and active:
         last = await db.scalar(select(NarrativeSummary.narrative).where(
             NarrativeSummary.tenant_id == tenant.id, NarrativeSummary.created_at >= start,
         ).order_by(NarrativeSummary.created_at.desc()).limit(1))
@@ -114,7 +216,7 @@ async def ranking(db: AsyncSession, now: datetime) -> str:
         if tenant.slug == "legacy":
             continue
         stats = totals[tenant.id].totals
-        if not stats.total and not analyzing(coverage.get(tenant.id, [])):
+        if not stats.total and not has_checks(coverage.get(tenant.id, []), now):
             missing.append(tenant.name)
         else:
             rows.append((max(0, 100 - stats.penalty), tenant.name))
@@ -157,7 +259,7 @@ async def plan_reports(now: datetime) -> None:
             if not recipients:
                 continue
             day = now.astimezone(ZoneInfo(tenant.timezone)).date()
-            text = camera_status(tenant) if kind == "morning" else await digest(db, tenant, now)
+            text = camera_status(tenant, now) if kind == "morning" else await digest(db, tenant, now)
             for target in recipients:
                 await queue_text(db, target, tenant.id, kind, f"{tenant.id}:{day}", text)
 

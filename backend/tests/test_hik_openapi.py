@@ -327,6 +327,48 @@ async def test_repeated_device_page_does_not_loop():
 
 
 @pytest.mark.asyncio
+async def test_timeout_inventory_single_flight_and_expiry():
+    clock = Clock(1_700_000_000)
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        if request.url.path.endswith("/token/get"):
+            return _json(_token_body(area=""))
+        assert request.url.path.endswith("/areas/cameras/get")
+        calls += 1
+        await asyncio.sleep(0)
+        if calls == 2:
+            return _json({"errorCode": "OPEN000555"})
+        return _json({"errorCode": "0", "data": {"camera": [
+            {"deviceSerial": "NVR", "channelNo": 5, "onlineStatus": "0"},
+            {"deviceSerial": "NVR", "channelNo": 6, "online": False},
+            {"deviceSerial": "NVR", "channelNo": 7, "online": "1"},
+            {"deviceSerial": "NVR", "channelNo": 8, "status": "offline"},
+            {"deviceSerial": "NVR", "channelNo": 9, "status": "unknown"},
+            {"deviceSerial": "NVR", "channelNo": 10},
+        ]}})
+
+    client, http = _client(handler, clock=clock)
+    try:
+        lookup = client.channel_online_after_timeout
+        statuses = await asyncio.gather(*(lookup("NVR", ch) for ch in range(5, 12)))
+        assert statuses == [False, False, True, False, None, None, None]
+        assert await lookup("OTHER", 5) is None
+        clock.now += 60
+        assert await lookup("NVR", 5) is False
+        assert calls == 1
+        clock.now += 61
+        assert await asyncio.gather(lookup("NVR", 5), lookup("NVR", 7)) == [None, None]
+        assert calls == 2
+        clock.now += 121
+        assert await lookup("NVR", 7) is True
+        assert calls == 3
+    finally:
+        await http.aclose()
+
+
+@pytest.mark.asyncio
 async def test_cameras_parse_nested_and_flat_pages():
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/token/get"):

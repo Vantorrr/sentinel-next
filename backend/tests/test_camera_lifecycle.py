@@ -9,6 +9,8 @@ import pytest
 
 from sentinel.pipeline.camera import CameraConfig
 from sentinel.pipeline.manager import PipelineManager
+from sentinel.pipeline.stream_target import StreamState
+from sentinel.services.ai.zone_tracker import GUEST_CODE, ZoneConfig, ZoneTracker
 
 CAM = "hik-DEV-ch1"
 
@@ -58,6 +60,33 @@ def manager() -> PipelineManager:
 
 def _cam(url: str, name: str) -> CameraConfig:
     return CameraConfig(id=CAM, url=url, name=name, tenant_id="salon-a")
+
+
+def test_real_frame_analysis_and_rule_coverage_are_separate(manager: PipelineManager):
+    cam = _cam("hikconnect_openapi", "Вход")
+    state = StreamState(status="online", frames_received=2, analysis_status="zones_only")
+    manager._states[CAM] = state
+    tracker = ZoneTracker(CAM, cam.location_id, cam.tenant_id, [], poll_interval_sec=5)
+    manager._zone_trackers[CAM] = tracker
+    with patch("sentinel.pipeline.manager.time.time", return_value=200):
+        assert not manager._public_row(cam)["analysis_active"]
+        state.last_analysis_ms = 195_000
+        assert manager._public_row(cam)["analysis_active"]
+        assert not manager._public_row(cam)["rules_active"]
+        tracker.reload_zones([ZoneConfig("z", "Вход", "entrance", [(0, 0), (1, 0), (0, 1)])])
+        policy = {"open": True, "rules": {GUEST_CODE: {"enabled": True}}}
+        tracker.update([], {}, timestamp_ms=150_000, policy=policy)
+        assert not manager._public_row(cam)["rules_active"]
+        tracker.update([], {}, timestamp_ms=195_000, policy=policy)
+        assert manager._public_row(cam)["rules_active"]
+        assert manager._public_row(cam)["last_rule_check_at"] == "1970-01-01T00:03:15+00:00"
+        tracker.update([], {}, timestamp_ms=196_000, policy={"open": True, "rules": {}})
+        assert not manager._public_row(cam)["rules_active"]
+        tracker.update([], {}, timestamp_ms=197_000, policy=policy)
+        tracker.update([], {}, timestamp_ms=198_000, policy={"open": False})
+        assert not manager._public_row(cam)["rules_active"]
+        state.status = "timeout"
+        assert not manager._public_row(cam)["analysis_active"]
 
 
 @pytest.mark.asyncio

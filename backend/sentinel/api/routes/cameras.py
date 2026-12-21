@@ -62,6 +62,11 @@ class CameraResponse(BaseModel):
     last_frame_at: str | None = None
     retry_in_sec: int = 0
     analysis_status: str = "starting"
+    hik_channel_online: bool | None = None
+    analysis_active: bool = False
+    rules_active: bool = False
+    zones_configured: bool | None = None
+    last_rule_check_at: str | None = None
     frame_width: int | None = None
     frame_height: int | None = None
 
