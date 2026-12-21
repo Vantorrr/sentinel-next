@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.core.auth import TenantContext, get_current_tenant, require_ws_auth
@@ -14,12 +14,18 @@ router = APIRouter(prefix="/chat", tags=["chat"])
 
 
 class ChatRequest(BaseModel):
-    question: str
-    history: list[dict] = []
+    question: str = Field(min_length=1, max_length=4000)
+    history: list[dict] = Field(default_factory=list, max_length=20)
 
 
 class ChatResponse(BaseModel):
     answer: str
+
+
+def _scope(tenant: TenantContext) -> str:
+    if not tenant.tenant_id or (tenant.tenant_id == "__all__") != (tenant.role == "superadmin"):
+        raise HTTPException(403, "Требуется доступ к салону.")
+    return tenant.tenant_id
 
 
 @router.post("/", response_model=ChatResponse)
@@ -28,7 +34,7 @@ async def chat(
     tenant: TenantContext = Depends(get_current_tenant),
     db: AsyncSession = Depends(get_db),
 ) -> ChatResponse:
-    assistant = ChatAssistant(db, tenant_id=tenant.tenant_id)
+    assistant = ChatAssistant(db, tenant_id=_scope(tenant))
     answer = await assistant.ask(req.question, req.history)
     return ChatResponse(answer=answer)
 
@@ -39,8 +45,11 @@ async def chat_ws(
     tenant: TenantContext = Depends(require_ws_auth),
     db: AsyncSession = Depends(get_db),
 ) -> None:
+    if tenant.user_id == "demo":
+        await websocket.close(code=4003)
+        return
+    assistant = ChatAssistant(db, tenant_id=_scope(tenant))
     await websocket.accept()
-    assistant = ChatAssistant(db, tenant_id=tenant.tenant_id)
     history: list[dict] = []
 
     try:

@@ -17,7 +17,6 @@ import numpy as np
 from loguru import logger
 
 from sentinel.core.config import get_settings
-from sentinel.core.logging_setup import log_face_id
 
 if TYPE_CHECKING:
     from qdrant_client import AsyncQdrantClient
@@ -86,17 +85,14 @@ class FaceReIDService:
 
     # ── Public API ──────────────────────────────────────────────────────────────
 
-    async def identify(self, face_crop: np.ndarray) -> Identity | None:
+    async def identify(self, face_crop: np.ndarray, *, tenant_id: str) -> Identity | None:
         if not self._ready or self._app is None:
             return None
         loop = asyncio.get_event_loop()
         embedding = await loop.run_in_executor(self._executor, self._get_embedding, face_crop)
         if embedding is None:
             return None
-        identity = await self._search(embedding)
-        if identity:
-            log_face_id(identity.name, identity.category, identity.similarity, "reid")
-        return identity
+        return await self._search(embedding, tenant_id=tenant_id)
 
     async def get_embedding_for_face(self, image: np.ndarray) -> np.ndarray | None:
         loop = asyncio.get_event_loop()
@@ -109,17 +105,21 @@ class FaceReIDService:
         category: str,
         embedding: np.ndarray,
         visit_count: int = 0,
+        *,
+        tenant_id: str,
     ) -> None:
         from qdrant_client.models import PointStruct  # lazy
+        if not tenant_id or tenant_id == "__all__":
+            raise ValueError("A salon is required for enrollment")
         if self._qdrant is None:
-            logger.warning("Qdrant unavailable — cannot register face for {}", name)
-            return
+            raise RuntimeError("Qdrant unavailable")
         await self._qdrant.upsert(
             collection_name=cfg.QDRANT_COLLECTION_FACES,
             points=[PointStruct(
                 id=str(uuid.uuid4()),
                 vector=embedding.tolist(),
                 payload={
+                    "tenant_id": tenant_id,
                     "person_id": person_id,
                     "name": name,
                     "category": category,
@@ -127,7 +127,7 @@ class FaceReIDService:
                 },
             )],
         )
-        logger.success("✅ Enrolled: {} ({}) id={}", name, category, person_id)
+        logger.info("Face enrolled")
 
     # ── Internal ────────────────────────────────────────────────────────────────
 
@@ -145,21 +145,31 @@ class FaceReIDService:
         emb = face.normed_embedding
         return emb.astype(np.float32) if emb is not None else None
 
-    async def _search(self, embedding: np.ndarray) -> Identity | None:
-        if self._qdrant is None:
+    async def _search(self, embedding: np.ndarray, *, tenant_id: str) -> Identity | None:
+        if self._qdrant is None or not tenant_id or tenant_id == "__all__":
             return None
-        hits = await self._qdrant.search(
+        from qdrant_client.models import FieldCondition, Filter, MatchValue
+
+        # Do not silently match historical points without an owner. They need
+        # re-enrollment, since legacy agents could submit arbitrary person IDs.
+        result = await self._qdrant.query_points(
             collection_name=cfg.QDRANT_COLLECTION_FACES,
-            query_vector=embedding.tolist(),
+            query=embedding.tolist(),
+            query_filter=Filter(must=[
+                FieldCondition(key="tenant_id", match=MatchValue(value=tenant_id)),
+            ]),
+            with_payload=True,
             limit=1,
             score_threshold=cfg.FACE_SIMILARITY_THRESHOLD,
         )
-        if not hits:
+        if not result.points:
             return None
-        hit = hits[0]
+        hit = result.points[0]
         p = hit.payload or {}
+        if p.get("tenant_id") != tenant_id or not p.get("person_id"):
+            return None
         return Identity(
-            person_id=str(p.get("person_id", hit.id)),
+            person_id=str(p["person_id"]),
             name=str(p.get("name", "Незнакомец")),
             category=str(p.get("category", "new")),
             similarity=float(hit.score),

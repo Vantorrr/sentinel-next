@@ -7,14 +7,16 @@ Owns all CameraProcessor tasks. Thread-safe via asyncio.
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict
+import math
+import os
+import time
 from typing import Any
 
 from loguru import logger
 
 from sentinel.core.config import get_settings
 from sentinel.core.events import EventBus, EventType, SentinelEvent
-from sentinel.pipeline.camera import CameraConfig, CameraReader
+from sentinel.pipeline.camera import CameraConfig, CameraFrame, CameraReader
 from sentinel.pipeline.stream_target import (
     StreamState,
     classify_stream_url,
@@ -62,12 +64,18 @@ class PipelineManager:
             return
         await self._ensure_models()
 
+    @staticmethod
+    def _skip_reid() -> bool:
+        return bool(os.getenv("RAILWAY_ENVIRONMENT") and not os.getenv("QDRANT_URL"))
+
     def _models_ready(self) -> bool:
         return (
             self._detection is not None
             and self._detection.ready
-            and self._reid is not None
-            and self._reid.ready
+            and (
+                (self._reid is not None and self._reid.ready)
+                or self._skip_reid()
+            )
         )
 
     def _drop_unready_models(self) -> None:
@@ -91,6 +99,9 @@ class PipelineManager:
         try:
             logger.info("🚀 Loading AI models (YOLO + InsightFace)…")
             self._detection = await self._load_service(self._detection, DetectionService)
+            if self._skip_reid():
+                logger.info("No Qdrant service, using zone rules without face recognition")
+                return
             self._reid = await self._load_service(self._reid, FaceReIDService)
             if not self._models_ready():
                 raise RuntimeError("AI service load returned before it was ready")
@@ -146,6 +157,16 @@ class PipelineManager:
         )
         self._cameras[config.id] = config
         self._states[config.id] = state
+        if config.snapshots:
+            state.host_class = state.scheme = config.source_type
+            state.requirement = ""
+            if start:
+                task = asyncio.create_task(
+                    self._run_snapshots(config, state), name=f"snapshots-{config.id}"
+                )
+                self._tasks[config.id] = task
+                task.add_done_callback(lambda t, cid=config.id: self._on_task_done(cid, t))
+            return
         if target.blocked or not start:
             # Legacy placeholder / passwordless rows stay stored and visible.
             # Do not open them and do not rewrite the host.
@@ -163,6 +184,64 @@ class PipelineManager:
         )
         self._tasks[config.id] = starter
         starter.add_done_callback(lambda t, cid=config.id: self._on_task_done(cid, t))
+
+    async def _run_snapshots(self, config: CameraConfig, state: StreamState) -> None:
+        """Keep health and live preview available independently of AI readiness.
+
+        The reader never queues more than one frame while the model loads,
+        inference runs or a verification is pending. Old pictures cannot catch
+        up as a burst of observations.
+        """
+        reader = CameraReader(config, state)
+        latest: asyncio.Queue[CameraFrame] = asyncio.Queue(maxsize=1)
+
+        async def poll() -> None:
+            async for frame in reader.stream():
+                if latest.full():
+                    latest.get_nowait()
+                latest.put_nowait(frame)
+
+        async with asyncio.TaskGroup() as group:
+            group.create_task(poll(), name=f"capture-{config.id}")
+            processor: CameraProcessor | None = None
+            retry_at = 0.0
+            while True:
+                frame = await latest.get()
+                if not processor:
+                    if time.monotonic() < retry_at:
+                        continue
+                    try:
+                        try:
+                            await self._ensure_models()
+                        except Exception:
+                            # Desk occupancy still works without Face ReID.
+                            if self._detection is None or not self._detection.ready:
+                                raise
+                        zones = await load_zones_for_camera(config.id, config.tenant_id)
+                        tracker = ZoneTracker(
+                            config.id, config.location_id, config.tenant_id, zones,
+                            poll_interval_sec=config.poll_interval_sec,
+                        )
+                        self._zone_trackers[config.id] = tracker
+                        processor = CameraProcessor(
+                            reader=reader, detection_svc=self._detection,
+                            tracking_svc=None, reid_svc=self._reid,
+                            heatmap_svc=self._heatmap, bus=self._bus, zone_tracker=tracker,
+                        )
+                    except Exception as exc:
+                        state.analysis_status = "unavailable"
+                        retry_at = time.monotonic() + 60
+                        logger.warning("Camera {}: AI unavailable ({})", config.id, type(exc).__name__)
+                        continue
+                if state.status != "online" or not latest.empty():
+                    continue
+                if time.time() - frame.timestamp_ms / 1000 > max(10, config.poll_interval_sec * 2):
+                    continue
+                await processor.process_frame(frame)
+
+    def latest_snapshot(self, camera_id: str) -> bytes | None:
+        state = self._states.get(camera_id)
+        return state.latest_jpeg if state else None
 
     def _bump_generation(self, camera_id: str) -> int:
         generation = self._generations.get(camera_id, 0) + 1
@@ -192,7 +271,7 @@ class PipelineManager:
             if not self._is_current(config.id, generation, state):
                 return
             try:
-                zone_configs = await load_zones_for_camera(config.id)
+                zone_configs = await load_zones_for_camera(config.id, config.tenant_id)
             except Exception as exc:
                 logger.warning("Failed to load zones for camera {}: {}", config.id, exc)
                 zone_configs = []
@@ -241,7 +320,7 @@ class PipelineManager:
         if not zt:
             return
         try:
-            zone_configs = await load_zones_for_camera(camera_id)
+            zone_configs = await load_zones_for_camera(camera_id, zt.tenant_id)
             zt.reload_zones(zone_configs)
         except Exception as exc:
             logger.error("Failed to reload zones for {}: {}", camera_id, exc)
@@ -249,16 +328,18 @@ class PipelineManager:
     def remove_camera(self, camera_id: str) -> bool:
         self._bump_generation(camera_id)
         task = self._tasks.pop(camera_id, None)
-        self._cameras.pop(camera_id, None)
+        removed = self._cameras.pop(camera_id, None)
         self._states.pop(camera_id, None)
         self._tracking_pool.pop(camera_id, None)
+        self._heatmap.reset(camera_id)
         self._zone_trackers.pop(camera_id, None)
         if task and not task.done():
             task.cancel()
             asyncio.create_task(self._bus.publish(SentinelEvent(
                 type=EventType.CAMERA_OFFLINE,
                 camera_id=camera_id,
-                location_id="unknown",
+                location_id=removed.location_id if removed else "unknown",
+                tenant_id=removed.tenant_id if removed else "legacy",
             )))
             logger.info("📷 Camera '{}' removed", camera_id)
             return True
@@ -274,10 +355,19 @@ class PipelineManager:
             "location_id": cam.location_id,
             "tenant_id": cam.tenant_id,
             "enabled": cam.enabled,
+            "source_type": cam.source_type,
+            "hik_team": cam.hik_team,
+            "hik_serial": cam.hik_serial,
+            "hik_channel": cam.hik_channel,
+            "poll_interval_sec": cam.poll_interval_sec,
+            "retry_in_sec": max(0, math.ceil(state.retry_at - time.monotonic())),
+            "analysis_status": state.analysis_status,
+            "frame_width": state.frame_width,
+            "frame_height": state.frame_height,
             "running": live,
             "stream_status": state.status,
             "frames_received": state.frames_received,
-            "last_frame_at": state.last_frame_at,
+            "last_frame_at": state.latest_jpeg_at or state.last_frame_at,
             "last_error": redact_text(state.last_error),
             "host_class": state.host_class,
             "requirement": state.requirement,
@@ -313,6 +403,9 @@ class PipelineManager:
             self._tasks.pop(camera_id, None)
             return
         if exc := task.exception():
+            if camera_id in self._states:
+                self._states[camera_id].status = "offline"
+                self._states[camera_id].last_error = "Обработка камеры прервана"
             logger.error("❌ Camera task '{}' crashed: {}", camera_id, exc)
             self._tasks.pop(camera_id, None)
 

@@ -23,7 +23,7 @@ RUN pip install --upgrade pip hatchling \
 
 # Pre-download YOLO nano weights
 RUN mkdir -p /app/data/models /app/data/snapshots /app/logs \
-    && python -c "from ultralytics import YOLO; YOLO('yolo11n.pt')" 2>/dev/null || true
+    && python -c "from ultralytics import YOLO; YOLO('yolo11n.pt')" && mv yolo11n.pt /app/data/models/
 
 EXPOSE 8000
 

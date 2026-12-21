@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import secrets
 import uuid
+from typing import Literal
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
 from loguru import logger
 from pydantic import BaseModel
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.core.auth import TenantContext, hash_password, require_superadmin
@@ -58,7 +59,7 @@ class CreateUserRequest(BaseModel):
     email: str
     password: str
     name: str = ""
-    role: str = "admin"
+    role: Literal["admin", "viewer"] = "admin"
 
 
 class UserResponse(BaseModel):
@@ -240,11 +241,12 @@ async def set_telegram(
     tenant = await db.get(Tenant, body.tenant_id)
     if not tenant:
         raise HTTPException(404, "Tenant not found")
-    await db.execute(
-        update(Tenant).where(Tenant.id == body.tenant_id).values(
-            telegram_chat_id=body.telegram_chat_id,
-        )
-    )
+    from sentinel.services.notifications.links import set_legacy_chat
+
+    chat_id = (body.telegram_chat_id or "").strip() or None
+    if chat_id and (len(chat_id) > 20 or not chat_id.removeprefix("-").isdigit()):
+        raise HTTPException(422, "Требуется числовой идентификатор чата")
+    await set_legacy_chat(db, tenant, chat_id)
     await db.commit()
     return {"updated": body.tenant_id}
 

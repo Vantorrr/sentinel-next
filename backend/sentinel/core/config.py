@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import os
+import secrets
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -40,10 +40,10 @@ class Settings(BaseSettings):
 
     # ── Application ──────────────────────────────────────────────────────────
     APP_NAME: str = "Sentinel-Next"
-    APP_VERSION: str = "2026.1.0"
+    APP_VERSION: str = "2026.2.0"
     DEBUG: bool = False
     LOG_LEVEL: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
-    SECRET_KEY: str = Field(default="change-me-in-production-32chars+", description="JWT signing secret")
+    SECRET_KEY: str = Field(default_factory=lambda: secrets.token_urlsafe(48), description="JWT signing secret")
     CORS_ORIGINS: list[str] = ["http://localhost:3000", "http://localhost:3001", "http://localhost"]
 
     # ── Server ────────────────────────────────────────────────────────────────
@@ -64,6 +64,7 @@ class Settings(BaseSettings):
 
     # ── AI Models ────────────────────────────────────────────────────────────
     YOLO_MODEL: str = "yolo11n.pt"
+    YOLO_IMGSZ: int = Field(default=640, ge=320, le=1536)
     YOLO_CONFIDENCE: float = 0.45
     YOLO_IOU: float = 0.45
     YOLO_DEVICE: str = ""           # "" = auto-detect at runtime (cuda → cpu)
@@ -106,10 +107,28 @@ class Settings(BaseSettings):
     # above stays available for accounts without an OpenAPI key.
     HIK_APP_KEY: str = ""
     HIK_APP_SECRET: str = ""
+    HIK_TEAMS_JSON: str = ""
     HIK_API_BASE_URL: str = "https://hikcentralconnectru.com"
 
     # ── Telegram ───────────────────────────────────────────────────────────
     TELEGRAM_BOT_TOKEN: str = ""
+
+    TELEGRAM_WEBHOOK_URL: str = ""
+    TELEGRAM_WEBHOOK_SECRET: str = ""
+    FRONTEND_URL: str = ""
+    VAPID_PRIVATE_KEY: str = ""
+    VAPID_PUBLIC_KEY: str = ""
+    VAPID_CONTACT: str = ""
+    BOOTSTRAP_ADMIN_PASSWORD: str = ""
+    BOOTSTRAP_SALON_PASSWORD: str = ""
+
+    # Evidence is private. Mount this directory as a persistent volume.
+    EVIDENCE_DIR: str = "data/evidence"
+    EVIDENCE_TTL_DAYS: int = Field(default=14, ge=1, le=90)
+    VLM_ENABLED: bool = False
+    VLM_MODEL: str = "gpt-5.4-mini"
+    VLM_DAILY_LIMIT: int = Field(default=100, ge=0)
+    VLM_CONFIDENCE: float = Field(default=0.85, ge=0.0, le=1.0)
 
     # ── Sentry ───────────────────────────────────────────────────────────────
     SENTRY_DSN: str = ""

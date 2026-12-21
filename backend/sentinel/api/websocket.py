@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 
-from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from loguru import logger
 from pydantic import BaseModel
 
@@ -25,6 +25,16 @@ SUPERADMIN_TENANT = "__all__"
 class ConnectionFilter(BaseModel):
     location_ids: list[str] = []
     event_types: list[str] = []
+
+
+def visible_event(tenant: TenantContext, event: SentinelEvent) -> bool:
+    if tenant.role == "superadmin" and tenant.tenant_id == SUPERADMIN_TENANT:
+        return True
+    if not tenant.tenant_id or tenant.tenant_id == SUPERADMIN_TENANT:
+        return False
+    if tenant.user_id == "demo" and event.camera_id != "demo-cam-1":
+        return False
+    return event.tenant_id == tenant.tenant_id
 
 
 @router.websocket("/ws/events")
@@ -48,7 +58,6 @@ async def events_gateway(
                 raw = await websocket.receive_text()
                 data = json.loads(raw)
                 filter_cfg = ConnectionFilter(**data)
-                logger.debug("WS filter updated: {}", data)
             except Exception:
                 break
 
@@ -66,10 +75,8 @@ async def events_gateway(
                 continue
 
             # Tenant isolation: only send events belonging to this tenant
-            if tenant.tenant_id != SUPERADMIN_TENANT:
-                event_tenant = event.tenant_id
-                if event_tenant and event_tenant != tenant.tenant_id:
-                    continue
+            if not visible_event(tenant, event):
+                continue
 
             if filter_cfg.location_ids and event.location_id not in filter_cfg.location_ids:
                 continue

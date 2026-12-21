@@ -64,9 +64,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
         if (
             path in PUBLIC_PATHS
-            or path.startswith("/auth")
+            or path == "/api/v1/notifications/telegram/webhook"
+            or path.startswith("/auth/")
             or path.startswith("/ws/")
-            or request.headers.get("upgrade", "").lower() == "websocket"
         ):
             return await call_next(request)
 
@@ -116,17 +116,17 @@ async def _seed_bootstrap() -> None:
         result = await session.execute(
             select(User).where(User.role == "superadmin").limit(1)
         )
-        if not result.scalar_one_or_none():
+        if not result.scalar_one_or_none() and cfg.BOOTSTRAP_ADMIN_PASSWORD:
             session.add(User(
                 id=str(uuid.uuid4()),
                 tenant_id=None,
                 email="admin@sentinel.ai",
-                password_hash=hash_password("admin"),
+                password_hash=hash_password(cfg.BOOTSTRAP_ADMIN_PASSWORD),
                 name="Superadmin",
                 role="superadmin",
                 is_active=True,
             ))
-            logger.info("🔐 Superadmin seeded: admin@sentinel.ai / admin (CHANGE PASSWORD!)")
+            logger.info("🔐 Superadmin seeded: platform administrator")
 
         # Product salon — not a demo camera, a real tenant to attach RTSP/Hik cams
         salon = (await session.execute(
@@ -150,17 +150,17 @@ async def _seed_bootstrap() -> None:
         salon_admin = (await session.execute(
             select(User).where(User.email == "salon@vaitai.ai")
         )).scalar_one_or_none()
-        if not salon_admin:
+        if not salon_admin and cfg.BOOTSTRAP_SALON_PASSWORD:
             session.add(User(
                 id=str(uuid.uuid4()),
                 tenant_id=salon.id,
                 email="salon@vaitai.ai",
-                password_hash=hash_password("salon"),
+                password_hash=hash_password(cfg.BOOTSTRAP_SALON_PASSWORD),
                 name="Админ салона",
                 role="admin",
                 is_active=True,
             ))
-            logger.info("🔐 Salon admin seeded: salon@vaitai.ai / salon (CHANGE PASSWORD!)")
+            logger.info("🔐 Salon admin seeded: salon administrator")
 
         await session.commit()
 
@@ -238,6 +238,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # API must stay up even if AI warmup fails (Railway RAM limits)
         logger.error("PipelineManager startup issue: {} — API continues", exc)
 
+    from sentinel.services.analytics.incidents import cleanup_loop
+    evidence_task = asyncio.create_task(cleanup_loop(), name="evidence-retention")
     db_writer = DBWriter()
     db_writer_task = asyncio.create_task(db_writer.run(), name="db-writer")
 
@@ -318,7 +320,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     db_writer_task.cancel()
     summarizer_task.cancel()
     edge_outbox_task.cancel()
-    tasks_to_cancel = [db_writer_task, summarizer_task, edge_outbox_task]
+    evidence_task.cancel()
+    tasks_to_cancel = [db_writer_task, summarizer_task, edge_outbox_task, evidence_task]
     if tg_task:
         tg_task.cancel()
         tasks_to_cancel.append(tg_task)
@@ -365,6 +368,11 @@ except ImportError:
     pass
 
 # ── Routes ─────────────────────────────────────────────────────────────────────
+from sentinel.api.routes.notifications import router as notifications_router
+from sentinel.services.push import router as push_router
+
+app.include_router(push_router, prefix="/api/v1")
+app.include_router(notifications_router, prefix="/api/v1")
 app.include_router(auth_router)
 app.include_router(cameras_router, prefix="/api/v1")
 app.include_router(persons_router, prefix="/api/v1")

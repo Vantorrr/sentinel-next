@@ -675,7 +675,7 @@ def test_singleton_bind():
 
 @pytest.mark.asyncio
 async def test_routes_prefer_openapi_and_map_snapshot_errors(monkeypatch: pytest.MonkeyPatch):
-    tenant = TenantContext(tenant_id="salon", role="admin")
+    tenant = TenantContext(tenant_id="__all__", role="superadmin")
 
     class OpenApi:
         async def list_devices(self) -> list[HikOpenDevice]:
@@ -703,7 +703,7 @@ async def test_routes_prefer_openapi_and_map_snapshot_errors(monkeypatch: pytest
                 raise HikOpenApiError("OPEN000002", "HIK_APP_SECRET was rejected.")
             return JPEG
 
-    monkeypatch.setattr(hik_routes, "get_or_create_hik_openapi_client", lambda: OpenApi())
+    monkeypatch.setattr(hik_routes, "get_or_create_hik_openapi_client", lambda team: OpenApi())
 
     devices = await hik_routes.list_hikconnect_devices(tenant)
     assert devices["source"] == "openapi"
@@ -746,8 +746,8 @@ async def test_routes_prefer_openapi_and_map_snapshot_errors(monkeypatch: pytest
 
 @pytest.mark.asyncio
 async def test_routes_fall_back_to_app_client_without_openapi_keys(monkeypatch: pytest.MonkeyPatch):
-    tenant = TenantContext(tenant_id="salon", role="admin")
-    monkeypatch.setattr(hik_routes, "get_or_create_hik_openapi_client", lambda: None)
+    tenant = TenantContext(tenant_id="__all__", role="superadmin")
+    monkeypatch.setattr(hik_routes, "get_or_create_hik_openapi_client", lambda team: None)
 
     class AppCamera:
         device_serial = "SER"

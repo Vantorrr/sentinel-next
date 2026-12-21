@@ -10,15 +10,21 @@ Two clients share these routes:
 
 from __future__ import annotations
 
+from uuid import NAMESPACE_URL, uuid5
+
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 from loguru import logger
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.core.auth import TenantContext, get_current_tenant, require_superadmin
+from sentinel.core.config import get_settings
 from sentinel.db.base import get_db
 from sentinel.db.models.camera import CameraRecord
+from sentinel.db.models.tenant import Tenant
 from sentinel.pipeline.camera import CameraConfig
 from sentinel.pipeline.manager import get_manager
 from sentinel.pipeline.stream_target import (
@@ -32,6 +38,9 @@ from sentinel.services.hikconnect.client import (
     init_hikconnect,
 )
 from sentinel.services.hikconnect.openapi import (
+    DEFAULT_TEAM,
+    RequestBudget,
+    configured_teams,
     HikOpenApiEncryptedError,
     HikOpenApiError,
     HikOpenApiTimeoutError,
@@ -78,11 +87,72 @@ class HikConnectLogin(BaseModel):
 
 
 class ImportCameraBody(BaseModel):
-    device_serial: str
-    channel_no: int = 1
-    name: str = ""
-    location_id: str = "default"
+    hik_team: str = Field(default=DEFAULT_TEAM, pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    device_serial: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,48}$")
+    channel_no: int = Field(default=1, ge=1, le=65535)
+    name: str = Field(default="", max_length=255)
+    location_id: str = Field(default="default", max_length=128)
+    poll_interval_sec: int = Field(default=5, ge=3, le=30)
+    tenant_id: str | None = None
     quality: int = 2  # 1=HD 2=SD
+
+
+def _team_client(team: str):
+    client = get_or_create_hik_openapi_client(team)
+    if client is None and team != DEFAULT_TEAM:
+        raise HTTPException(404, "Подключение не найдено")
+    return client
+
+
+async def _bindings(
+    tenant: TenantContext, db: AsyncSession, team: str, *, openapi: bool,
+) -> set[tuple[str, int]] | None:
+    """A shared cloud credential grants no implicit access to other salons.
+
+    A legacy app binding does not authorize an OpenAPI channel, even if it
+    happens to use the same serial and channel number.
+    """
+    if tenant.role == "superadmin":
+        return None
+    rows = (await db.execute(
+        select(CameraRecord).where(
+            CameraRecord.tenant_id == tenant.tenant_id,
+            CameraRecord.hik_team == team,
+            CameraRecord.enabled.is_(True),
+        )
+    )).scalars()
+    if openapi:
+        return {
+            (row.hik_serial, row.hik_channel) for row in rows
+            if row.hik_serial and row.hik_channel and row.source_type == "hikconnect_openapi"
+        }
+    return {
+        (row.ezviz_serial, row.ezviz_channel or 1) for row in rows
+        if row.ezviz_serial and row.source_type == "stream"
+    }
+
+
+@router.get("/teams")
+async def teams(
+    _: TenantContext = Depends(require_superadmin),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Account-wide capacity is visible only to the platform operator."""
+    rows = (await db.execute(
+        select(CameraRecord).where(
+            CameraRecord.source_type == "hikconnect_openapi", CameraRecord.enabled.is_(True)
+        )
+    )).scalars().all()
+    result = []
+    for team in configured_teams():
+        cameras = [cam for cam in rows if cam.hik_team == team]
+        result.append({
+            "id": team,
+            "cameras": len(cameras),
+            "requests_per_sec": round(sum(1 / max(3, cam.poll_interval_sec) for cam in cameras), 3),
+            "budget": round(1000 / RequestBudget.spacing_ms, 2),
+        })
+    return {"teams": result}
 
 
 @router.post("/connect")
@@ -132,10 +202,16 @@ async def connect_hikconnect(
 
 @router.get("/devices")
 async def list_hikconnect_devices(
-    _: TenantContext = Depends(get_current_tenant),
+    tenant: TenantContext = Depends(get_current_tenant),
+    team: str = DEFAULT_TEAM,
+    db: AsyncSession = Depends(get_db),
 ) -> dict:
     """List NVRs. OpenAPI is used when an app key and secret are configured."""
-    openapi = get_or_create_hik_openapi_client()
+    openapi = _team_client(team)
+    bindings = await _bindings(tenant, db, team, openapi=openapi is not None)
+    if bindings == set():
+        return {"source": "openapi" if openapi else "app", "devices": []}
+    allowed = None if bindings is None else {serial for serial, _ in bindings}
     if openapi is not None:
         try:
             devices = await openapi.list_devices()
@@ -143,7 +219,8 @@ async def list_hikconnect_devices(
             raise _openapi_http(exc) from exc
         return {
             "source": "openapi",
-            "devices": [_device_row_openapi(device) for device in devices],
+            "devices": [_device_row_openapi(device) for device in devices
+                        if allowed is None or device.serial in allowed],
         }
 
     client = get_hikconnect_client()
@@ -167,17 +244,22 @@ async def list_hikconnect_devices(
                 "version": device.version,
                 "status": "offline" if device.offline else "online",
             }
-            for device in devices
+            for device in devices if allowed is None or device.serial in allowed
         ],
     }
 
 
 @router.get("/cameras")
 async def list_hikconnect_cameras(
-    _: TenantContext = Depends(get_current_tenant),
+    tenant: TenantContext = Depends(get_current_tenant),
+    team: str = DEFAULT_TEAM,
+    db: AsyncSession = Depends(get_db),
 ) -> dict:
     """List cameras. OpenAPI is preferred when an app key and secret are configured."""
-    openapi = get_or_create_hik_openapi_client()
+    openapi = _team_client(team)
+    allowed = await _bindings(tenant, db, team, openapi=openapi is not None)
+    if allowed == set():
+        return {"source": "openapi" if openapi else "app", "cameras": []}
     if openapi is not None:
         try:
             cameras = await openapi.list_cameras()
@@ -185,7 +267,8 @@ async def list_hikconnect_cameras(
             raise _openapi_http(exc) from exc
         return {
             "source": "openapi",
-            "cameras": [_camera_row_openapi(camera) for camera in cameras],
+            "cameras": [_camera_row_openapi(camera) for camera in cameras
+                        if allowed is None or (camera.device_serial, camera.channel_no) in allowed],
         }
 
     client = get_hikconnect_client()
@@ -207,7 +290,7 @@ async def list_hikconnect_cameras(
                     "channel_no": c.channel_no,
                     "status": "online" if c.signal_status == 1 else "offline",
                 }
-                for c in cameras
+                for c in cameras if allowed is None or (c.device_serial, c.channel_no) in allowed
             ],
         }
     except HikConnectError as exc:
@@ -218,13 +301,18 @@ async def list_hikconnect_cameras(
 async def hikconnect_snapshot(
     serial: str,
     channel: int = 1,
-    _: TenantContext = Depends(get_current_tenant),
+    tenant: TenantContext = Depends(get_current_tenant),
+    team: str = DEFAULT_TEAM,
+    db: AsyncSession = Depends(get_db),
 ) -> Response:
     """Live JPEG from an NVR channel. OpenAPI when configured, else the app ISAPI proxy."""
     if channel < 1:
         raise HTTPException(422, "Номер канала должен быть 1 или больше.")
 
-    openapi = get_or_create_hik_openapi_client()
+    openapi = _team_client(team)
+    allowed = await _bindings(tenant, db, team, openapi=openapi is not None)
+    if allowed is not None and (serial, channel) not in allowed:
+        raise HTTPException(404, "Камера не найдена")
     if openapi is not None:
         try:
             jpeg = await openapi.capture_snapshot(serial, channel)
@@ -266,107 +354,103 @@ async def import_hikconnect_camera(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Import a camera from Hik-Connect cloud into Sentinel."""
-    if tenant.tenant_id == "__all__":
-        raise HTTPException(
-            400,
-            "Superadmin cannot import cameras. "
-            "Войдите пользователем салона: переключения салона нет.",
-        )
+    if tenant.role not in {"admin", "superadmin"}:
+        raise HTTPException(403, "Требуются права администратора")
+    owner = body.tenant_id or tenant.tenant_id
+    if owner == "__all__":
+        raise HTTPException(422, "Выберите салон")
+    if tenant.role != "superadmin" and owner != tenant.tenant_id:
+        raise HTTPException(403, "Нет доступа к салону")
+    team = body.hik_team
+    openapi = _team_client(team)
+    allowed = await _bindings(tenant, db, team, openapi=openapi is not None)
+    key = (body.device_serial, body.channel_no)
+    if allowed is not None and key not in allowed:
+        raise HTTPException(403, "Новый канал к салону привязывает администратор сети")
 
-    client = get_hikconnect_client()
-    if not client:
-        raise HTTPException(400, "Hik-Connect не подключён")
-
-    try:
-        stream = await client.get_live_stream_url(
-            serial=body.device_serial,
-            channel=body.channel_no,
-            quality=body.quality,
-        )
-    except HikConnectError as exc:
-        raise HTTPException(422, detail={
-            "code": "cloud_stream_unavailable",
-            "message": f"Облако не отдало поток: {exc.message}",
-            "host_class": "",
-            "requirement": "edge_same_lan",
-        })
-
-    verdict = assess_hik_stream(stream.url, stream.protocol)
-    if not verdict.ok:
-        logger.info("Hik import rejected: {} {}", body.device_serial, verdict.code)
-        raise HTTPException(422, detail=verdict.as_detail())
-
-    stream_url = stream.url
-    cam_id = f"hik-{body.device_serial}-ch{body.channel_no}"
-    cam_name = body.name or f"Hik {body.device_serial} CH{body.channel_no}"
-    fps = 10 if body.quality == 2 else 5
-
-    existing = await db.get(CameraRecord, cam_id)
-    action = hik_upsert_action(
-        existing.tenant_id if existing else None,
-        tenant.tenant_id,
-    )
-    if action == "forbidden":
-        raise HTTPException(403, "Access denied")
-
-    if existing is None:
-        existing = CameraRecord(
-            id=cam_id,
-            tenant_id=tenant.tenant_id,
-            url=stream_url,
-            name=cam_name,
-            location_id=body.location_id,
-            fps_inference=fps,
-            enabled=True,
-            ezviz_serial=body.device_serial,
-            ezviz_channel=body.channel_no,
-        )
-        db.add(existing)
+    salon = await db.get(Tenant, owner)
+    if not salon or not salon.is_active:
+        raise HTTPException(404, "Активный салон не найден")
+    if openapi is not None:
+        channel_key = f"sentinel-hik/{team}/{body.device_serial}/{body.channel_no}"
+        cam_id = f"hc-{uuid5(NAMESPACE_URL, channel_key).hex}"
     else:
-        existing.url = stream_url
-        existing.name = cam_name
-        existing.location_id = body.location_id
-        existing.fps_inference = fps
-        existing.enabled = True
-        existing.ezviz_serial = body.device_serial
-        existing.ezviz_channel = body.channel_no
-
-    await db.commit()
-
-    config = CameraConfig(
-        id=cam_id,
-        url=stream_url,
-        location_id=body.location_id,
-        name=cam_name,
-        tenant_id=tenant.tenant_id,
-        fps_inference=fps,
-    )
+        cam_id = f"hik-{body.device_serial}-ch{body.channel_no}"
+    existing = await db.get(CameraRecord, cam_id)
+    if hik_upsert_action(existing.tenant_id if existing else None, owner) == "forbidden":
+        raise HTTPException(409, "Канал уже закреплён за другим салоном")
+    if not existing:
+        cameras = (await db.execute(
+            select(CameraRecord.id).where(CameraRecord.tenant_id == owner)
+        )).scalars().all()
+        if len(cameras) >= salon.max_cameras:
+            raise HTTPException(409, "Достигнут лимит камер салона")
     manager = get_manager()
-    # Replace runtime only after the row is committed. A failed insert must
-    # leave a legacy placeholder exactly as it was.
-    manager.remove_camera(cam_id)
-    manager.add_camera(config)
+    if not manager.diagnostics(cam_id) and len(manager.list_cameras()) >= get_settings().MAX_CAMERAS:
+        raise HTTPException(409, "Достигнут лимит камер сервера")
 
-    row = next((c for c in manager.list_cameras() if c["id"] == cam_id), None)
-    logger.info(
-        "Imported Hik-Connect camera: {} status={}",
-        cam_id,
-        (row or {}).get("stream_status"),
-    )
-    return {
-        "id": cam_id,
-        "name": cam_name,
-        "url": redact_stream_url(stream_url),
-        "location_id": body.location_id,
-        "running": bool(row and row.get("running")),
-        "enabled": True,
-        "stream_status": (row or {}).get("stream_status", "connecting"),
-        "frames_received": (row or {}).get("frames_received", 0),
-        "host_class": (row or {}).get("host_class", ""),
-        "requirement": (row or {}).get("requirement", ""),
-        "last_error": (row or {}).get("last_error", ""),
-        "message": "Кадр ещё не получен. Онлайн появится только после первого кадра.",
-    }
+    name = body.name.strip() or f"Hik {body.device_serial} CH{body.channel_no}"
+    record = existing or CameraRecord(id=cam_id, tenant_id=owner)
+    if openapi is not None:
+        try:
+            channels = await openapi.list_cameras()
+        except HikOpenApiError as exc:
+            raise _openapi_http(exc) from exc
+        channel = next(
+            (c for c in channels if (c.device_serial, c.channel_no) == key), None
+        )
+        if not channel:
+            raise HTTPException(404, "Канал отсутствует в Hik-Connect")
+        name = body.name.strip() or channel.name or name
+        record.source_type = "hikconnect_openapi"
+        record.hik_team = team
+        record.hik_serial, record.hik_channel = key
+        record.poll_interval_sec = body.poll_interval_sec
+        record.ezviz_serial = record.ezviz_channel = None
+        record.url = ""
+        record.fps_inference = 1
+    else:
+        if existing and existing.source_type == "hikconnect_openapi":
+            raise HTTPException(503, "Для этой камеры требуются ключи Hik-Connect OpenAPI")
+        client = get_hikconnect_client()
+        if not client:
+            raise HTTPException(400, "Hik-Connect не подключён")
+        try:
+            stream = await client.get_live_stream_url(
+                serial=body.device_serial, channel=body.channel_no, quality=body.quality,
+            )
+        except HikConnectError as exc:
+            raise HTTPException(422, detail={
+                "code": "cloud_stream_unavailable",
+                "message": f"Облако не отдало поток: {exc.message}",
+                "host_class": "",
+                "requirement": "edge_same_lan",
+            }) from exc
+        verdict = assess_hik_stream(stream.url, stream.protocol)
+        if not verdict.ok:
+            raise HTTPException(422, detail=verdict.as_detail())
+        record.source_type = "stream"
+        record.url = stream.url
+        record.ezviz_serial, record.ezviz_channel = key
+        record.fps_inference = 10 if body.quality == 2 else 5
+    record.enabled = True
+    record.name = name[:255]
+    record.location_id = body.location_id
+    if existing is None:
+        db.add(record)
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(409, "Канал уже зарегистрирован") from exc
+
+    from sentinel.api.routes.cameras import camera_config
+
+    config = camera_config(record)
+    if existing:
+        manager.remove_camera(cam_id)
+    manager.add_camera(config)
+    return next(row for row in manager.list_cameras() if row["id"] == cam_id)
 
 
 @router.post("/refresh/{camera_id}")
@@ -376,6 +460,8 @@ async def refresh_hikconnect_stream(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Refresh HLS stream URL for a Hik-Connect camera (tokens expire ~24h)."""
+    if tenant.role not in {"admin", "superadmin"}:
+        raise HTTPException(403, "Требуются права администратора")
     record = await db.get(CameraRecord, camera_id)
     if not record or not record.ezviz_serial:
         raise HTTPException(404, "Это не Hik-Connect камера")

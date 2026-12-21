@@ -43,7 +43,7 @@ class DetectionService:
 
     def __init__(self) -> None:
         self._model = None
-        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="yolo")
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="yolo")
         self._ready = False
         self._frame_count = 0
         self._fps_log_every = 200
@@ -72,7 +72,7 @@ class DetectionService:
 
     async def detect(self, image: np.ndarray) -> list[DetectionResult]:
         if not self._ready or self._model is None:
-            return []
+            raise RuntimeError("Detection model unavailable")
         loop = asyncio.get_event_loop()
         results = await loop.run_in_executor(self._executor, self._run_inference, image)
 
@@ -90,7 +90,7 @@ class DetectionService:
             iou=cfg.YOLO_IOU,
             classes=[PERSON_CLASS_ID],
             verbose=False,
-            imgsz=640,
+            imgsz=cfg.YOLO_IMGSZ,
         )
         detections: list[DetectionResult] = []
         for r in results:

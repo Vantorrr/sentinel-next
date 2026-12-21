@@ -55,6 +55,12 @@ class StreamState:
     host_class: str = ""
     requirement: str = ""
     scheme: str = ""
+    latest_jpeg: bytes | None = None
+    latest_jpeg_at: str | None = None
+    retry_at: float = 0.0
+    analysis_status: str = "starting"
+    frame_width: int | None = None
+    frame_height: int | None = None
 
 
 _PLACEHOLDER_REASON = (

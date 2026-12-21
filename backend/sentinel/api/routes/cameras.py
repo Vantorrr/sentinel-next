@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from loguru import logger
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sentinel.core.auth import TenantContext, get_current_tenant
 from sentinel.db.base import get_db
 from sentinel.db.models.camera import CameraRecord
+from sentinel.db.models.tenant import Tenant
 from sentinel.pipeline.camera import CameraConfig
 from sentinel.pipeline.manager import get_manager
 from sentinel.pipeline.stream_target import (
@@ -27,7 +28,8 @@ router = APIRouter(prefix="/cameras", tags=["cameras"])
 
 
 class AddCameraRequest(BaseModel):
-    id: str = Field(..., description="Unique camera ID")
+    id: str = Field(..., min_length=1, max_length=64, description="Unique camera ID")
+    tenant_id: str | None = None
     url: str = Field(..., description="RTSP URL, webcam index, or file path")
     name: str = ""
     location_id: str = "default"
@@ -52,6 +54,16 @@ class CameraResponse(BaseModel):
     last_error: str = ""
     host_class: str = ""
     requirement: str = ""
+    source_type: str = "stream"
+    hik_team: str = "waithaispa"
+    hik_serial: str | None = None
+    hik_channel: int | None = None
+    poll_interval_sec: int = 5
+    last_frame_at: str | None = None
+    retry_in_sec: int = 0
+    analysis_status: str = "starting"
+    frame_width: int | None = None
+    frame_height: int | None = None
 
 
 @router.get("/", response_model=list[CameraResponse])
@@ -63,8 +75,7 @@ async def list_cameras(
         return [CameraResponse(**c) for c in all_cams]
     return [
         CameraResponse(**c) for c in all_cams
-        if c.get("location_id", "").startswith(tenant.tenant_id)
-        or c.get("tenant_id") == tenant.tenant_id
+        if c.get("tenant_id") == tenant.tenant_id
     ]
 
 
@@ -74,12 +85,20 @@ async def add_camera(
     tenant: TenantContext = Depends(get_current_tenant),
     db: AsyncSession = Depends(get_db),
 ) -> CameraResponse:
-    if tenant.tenant_id == "__all__":
-        raise HTTPException(
-            400,
-            "Superadmin cannot add cameras. "
-            "Войдите пользователем салона: переключения салона нет.",
-        )
+    if tenant.role != "superadmin":
+        raise HTTPException(403, "Источник на общем сервере настраивает администратор сети")
+    if req.id.startswith(("hik-", "hc-")):
+        raise HTTPException(422, "Для этой камеры используйте импорт Hik-Connect")
+    if not req.tenant_id or req.tenant_id == "__all__":
+        raise HTTPException(400, "Superadmin: выберите салон для подключения камеры")
+    salon = await db.get(Tenant, req.tenant_id)
+    if not salon or not salon.is_active:
+        raise HTTPException(404, "Активный салон не найден")
+    camera_ids = (await db.execute(
+        select(CameraRecord.id).where(CameraRecord.tenant_id == salon.id)
+    )).scalars().all()
+    if len(camera_ids) >= salon.max_cameras:
+        raise HTTPException(409, "Достигнут лимит камер салона")
 
     target = classify_stream_url(req.url)
     if target.blocked:
@@ -90,13 +109,13 @@ async def add_camera(
             "requirement": target.requirement,
         })
 
-    location = f"{tenant.tenant_id}/{req.location_id}"
+    location = f"{salon.id}/{req.location_id}"
     cam_cfg = CameraConfig(
         id=req.id,
         url=req.url,
         name=req.name or req.id,
         location_id=location,
-        tenant_id=tenant.tenant_id,
+        tenant_id=salon.id,
         fps_inference=req.fps_inference,
         enabled=req.enabled,
     )
@@ -108,7 +127,7 @@ async def add_camera(
 
     record = CameraRecord(
         id=req.id,
-        tenant_id=tenant.tenant_id,
+        tenant_id=salon.id,
         url=req.url,
         name=req.name or req.id,
         location_id=req.location_id,
@@ -119,7 +138,7 @@ async def add_camera(
     await db.commit()
 
     try:
-        get_manager().add_camera(cam_cfg)
+        get_manager().add_camera(cam_cfg, start=req.enabled)
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
@@ -143,8 +162,12 @@ async def remove_camera(
 ) -> dict:
     from sentinel.db.models.zone import Zone
 
+    if tenant.role == "viewer":
+        raise HTTPException(403, "Требуются права администратора")
     record = await db.get(CameraRecord, camera_id)
-    if record and tenant.tenant_id != "__all__" and record.tenant_id != tenant.tenant_id:
+    if not record and tenant.role != "superadmin":
+        raise HTTPException(404, "Камера не найдена")
+    if record and tenant.role != "superadmin" and record.tenant_id != tenant.tenant_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
 
     # Zones have no FK to cameras — delete explicitly so salon config stays clean
@@ -154,14 +177,12 @@ async def remove_camera(
     for z in (await db.execute(zone_q)).scalars().all():
         await db.delete(z)
 
-    removed_runtime = get_manager().remove_camera(camera_id)
     if record:
         await db.delete(record)
-        await db.commit()
-    elif not removed_runtime:
+    await db.commit()
+    removed_runtime = get_manager().remove_camera(camera_id)
+    if not record and not removed_runtime:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found")
-    else:
-        await db.commit()
 
     return {"removed": camera_id}
 
@@ -172,6 +193,8 @@ async def test_connection(
     tenant: TenantContext = Depends(get_current_tenant),
 ) -> dict:
     """Try opening an RTSP/video stream and grab one frame."""
+    if tenant.role != "superadmin":
+        raise HTTPException(403, "Проверка источника доступна администратору сети")
     url = req.url.strip()
     if not url:
         raise HTTPException(400, "URL is empty")
@@ -231,6 +254,28 @@ async def test_connection(
     return result
 
 
+@router.get("/{camera_id}/snapshot")
+async def latest_snapshot(
+    camera_id: str,
+    tenant: TenantContext = Depends(get_current_tenant),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Last decoded JPEG, never an extra HCCGW call or an expiring cloud URL."""
+    record = await db.get(CameraRecord, camera_id)
+    manager = get_manager()
+    state = manager.diagnostics(camera_id)
+    if (not record or not state or record.tenant_id != state["tenant_id"]
+            or (tenant.role != "superadmin" and record.tenant_id != tenant.tenant_id)):
+        raise HTTPException(404, "Камера не найдена")
+    jpeg = manager.latest_snapshot(camera_id)
+    if not jpeg:
+        raise HTTPException(404, "Кадр ещё не получен")
+    return Response(
+        content=jpeg, media_type="image/jpeg",
+        headers={"Cache-Control": "private, no-store", "X-Frame-At": state["last_frame_at"]},
+    )
+
+
 @router.get("/{camera_id}/heatmap")
 async def get_heatmap(
     camera_id: str,
@@ -253,6 +298,8 @@ async def camera_diagnostics(
     """Safe stream status. Does not open the camera and does not rewrite the stored URL."""
     record = await db.get(CameraRecord, camera_id)
     runtime = get_manager().diagnostics(camera_id)
+    if runtime and record and runtime["tenant_id"] != record.tenant_id:
+        runtime = None
     if runtime is None and record is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found")
 
@@ -312,15 +359,15 @@ async def load_cameras_from_db() -> list[CameraConfig]:
             select(CameraRecord).where(CameraRecord.enabled == True)  # noqa: E712
         )).scalars().all()
 
-    configs: list[CameraConfig] = []
-    for r in rows:
-        configs.append(CameraConfig(
-            id=r.id,
-            url=r.url,
-            name=r.name,
-            location_id=f"{r.tenant_id}/{r.location_id}",
-            tenant_id=r.tenant_id,
-            fps_inference=r.fps_inference,
-            enabled=r.enabled,
-        ))
-    return configs
+    return [camera_config(r) for r in rows]
+
+
+def camera_config(record: CameraRecord) -> CameraConfig:
+    return CameraConfig(
+        id=record.id, url=record.url, name=record.name,
+        location_id=f"{record.tenant_id}/{record.location_id}", tenant_id=record.tenant_id,
+        fps_inference=record.fps_inference, enabled=record.enabled,
+        source_type=record.source_type, hik_team=record.hik_team,
+        hik_serial=record.hik_serial, hik_channel=record.hik_channel,
+        poll_interval_sec=record.poll_interval_sec or 5,
+    )

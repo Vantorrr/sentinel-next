@@ -104,11 +104,16 @@ def create_access_token(
 def verify_token(token: str) -> TokenPayload:
     try:
         data = jwt.decode(token, cfg.SECRET_KEY, algorithms=[_ALGORITHM])
-        return TokenPayload(**data)
-    except JWTError as exc:
+        payload = TokenPayload(**data)
+        if (not payload.tenant_id or not payload.exp or not payload.sub
+                or payload.role not in {"superadmin", "admin", "viewer"}
+                or (payload.role == "superadmin") != (payload.tenant_id == "__all__")):
+            raise JWTError("Некорректная область доступа")
+        return payload
+    except (ValueError, JWTError) as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Invalid token: {exc}",
+            detail="Недействительный токен",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
@@ -116,6 +121,8 @@ def verify_token(token: str) -> TokenPayload:
 # ── Resolve tenant from API key (DB lookup) ──────────────────────────────────
 
 async def _resolve_tenant_by_api_key(api_key: str) -> TenantContext | None:
+    if api_key == "sk-legacy-placeholder":
+        return None
     from sentinel.db.models.tenant import Tenant
     async with AsyncSessionLocal() as session:
         result = await session.execute(
@@ -130,6 +137,27 @@ async def _resolve_tenant_by_api_key(api_key: str) -> TenantContext | None:
                 tenant_name=tenant.name,
             )
     return None
+
+
+async def _active_context(token: str) -> TenantContext:
+    """Check that the previously issued JWT still belongs to this user and salon."""
+    from sentinel.db.models.tenant import Tenant, User
+
+    p = verify_token(token)
+    if p.role == "superadmin" and p.sub == "superadmin":
+        return TenantContext(p.tenant_id, p.role, p.sub, p.tenant_name)
+    async with AsyncSessionLocal() as db:
+        if p.role != "superadmin":
+            salon = await db.get(Tenant, p.tenant_id)
+            if not salon or not salon.is_active:
+                raise HTTPException(401, "Салон отключён")
+            if p.role == "admin" and p.sub == f"agent@{salon.slug}":
+                return TenantContext(salon.id, p.role, p.sub, salon.name)
+        user = await db.get(User, p.sub)
+        if (not user or not user.is_active or user.role != p.role
+                or (user.tenant_id or "__all__") != p.tenant_id):
+            raise HTTPException(401, "Доступ изменён. Войдите заново.")
+    return TenantContext(p.tenant_id, p.role, p.sub, p.tenant_name)
 
 
 # ── Dependencies ─────────────────────────────────────────────────────────────
@@ -160,13 +188,7 @@ async def get_current_tenant(
 
     # Method 3: Bearer JWT (dashboard users)
     if bearer and bearer.credentials:
-        payload = verify_token(bearer.credentials)
-        return TenantContext(
-            tenant_id=payload.tenant_id,
-            role=payload.role,
-            user_id=payload.sub,
-            tenant_name=payload.tenant_name,
-        )
+        return await _active_context(bearer.credentials)
 
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -207,13 +229,7 @@ async def require_ws_auth(
 
     # Try as JWT
     try:
-        payload = verify_token(token)
-        return TenantContext(
-            tenant_id=payload.tenant_id,
-            role=payload.role,
-            user_id=payload.sub,
-            tenant_name=payload.tenant_name,
-        )
+        return await _active_context(token)
     except HTTPException:
         await websocket.close(code=4001, reason="Invalid token")
         raise
@@ -253,14 +269,17 @@ async def login(req: LoginRequest) -> LoginResponse:
         tenant_name = ""
         tenant_id = user.tenant_id or ""
 
+        if (user.role == "superadmin") != (user.tenant_id is None):
+            raise HTTPException(403, "Проверьте права пользователя")
         if user.role == "superadmin":
             tenant_id = "__all__"
             tenant_name = "Platform"
 
         if user.tenant_id:
             t = await session.get(Tenant, user.tenant_id)
-            if t:
-                tenant_name = t.name
+            if not t or not t.is_active:
+                raise HTTPException(403, "Салон отключён")
+            tenant_name = t.name
 
         # Update last_login
         await session.execute(

@@ -6,7 +6,7 @@ import enum
 import secrets
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, func
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from sentinel.db.base import Base
@@ -32,6 +32,10 @@ class AgentStatus(str, enum.Enum):
 
 # ── Tenant (salon / organization) ────────────────────────────────────────────
 
+def default_schedule() -> dict[str, list[list[str]]]:
+    return {str(day): [["10:00", "22:00"]] for day in range(7)}
+
+
 class Tenant(Base):
     __tablename__ = "tenants"
 
@@ -49,6 +53,9 @@ class Tenant(Base):
     contact_phone: Mapped[str | None] = mapped_column(String(20))
     address: Mapped[str | None] = mapped_column(Text)
     notes: Mapped[str | None] = mapped_column(Text)
+    timezone: Mapped[str] = mapped_column(String(64), default="Europe/Moscow")
+    schedule: Mapped[dict] = mapped_column(JSON, default=default_schedule)
+    closed: Mapped[bool] = mapped_column(Boolean, default=False)
     telegram_chat_id: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(),

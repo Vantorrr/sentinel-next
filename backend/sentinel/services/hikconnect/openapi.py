@@ -21,14 +21,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+import redis.asyncio as redis
 from loguru import logger
 
 from sentinel.core.config import Settings, get_settings
@@ -119,6 +123,45 @@ def normalize_base_url(url: str) -> str:
     return raw
 
 
+class RequestBudget:
+    """One FIFO for all HCCGW requests, including discovery, refreshes and retries.
+
+    Each reader only queues its next request after its previous one completes.
+    The fair lock rotates through all due cameras without holding up other
+    channels when an NVR is slow. The Redis lease paces all application workers.
+    A presigned GET is to image storage, not to the HCCGW OpenAPI.
+    """
+
+    spacing_ms = 260  # less than four requests/s, leaving capacity for jitter
+
+    def __init__(self, shared: redis.Redis | None = None, app_key: str = "") -> None:
+        digest = hashlib.sha256(app_key.strip().encode()).hexdigest()[:32]
+        self._slot = f"sentinel:hik:hccgw:slot:{digest}"
+        self._shared = shared
+        self._turn = asyncio.Lock()
+        self._next = 0.0
+
+    async def acquire(self) -> None:
+        async with self._turn:
+            remaining = self._next - time.monotonic()
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+            if self._shared is not None:
+                try:
+                    while not await self._shared.set(
+                        self._slot, "1", nx=True, px=self.spacing_ms
+                    ):
+                        await asyncio.sleep(0.05)
+                except Exception as exc:
+                    # Fail closed instead of multiplying the quota by worker count.
+                    raise HikOpenApiError("QUOTA", "Нет связи с общей очередью Hik-Connect.") from exc
+            self._next = time.monotonic() + self.spacing_ms / 1000
+
+    async def aclose(self) -> None:
+        if self._shared is not None:
+            await self._shared.aclose()
+
+
 class HikOpenApiClient:
     """Async HCCGW client. One instance per process; token is cached on it."""
 
@@ -133,6 +176,7 @@ class HikOpenApiClient:
         page_size: int = DEFAULT_PAGE_SIZE,
         refresh_skew_seconds: int = TOKEN_REFRESH_SKEW_SECONDS,
         max_pages: int = MAX_PAGES,
+        budget: RequestBudget | None = None,
     ) -> None:
         self._app_key = app_key.strip()
         self._app_secret = app_secret.strip()
@@ -147,6 +191,7 @@ class HikOpenApiClient:
         self._expire_at: float | None = None
         self._user_id = ""
         self._lock = asyncio.Lock()
+        self._budget = budget or RequestBudget()
 
     @property
     def base_url(self) -> str:
@@ -165,6 +210,7 @@ class HikOpenApiClient:
         return self._token_is_fresh()
 
     async def aclose(self) -> None:
+        await self._budget.aclose()
         if self._owns_http:
             await self._http.aclose()
 
@@ -250,6 +296,7 @@ class HikOpenApiClient:
         self._expire_at = None
 
     async def _fetch_token(self) -> None:
+        await self._budget.acquire()
         url = f"{self._base_url}{TOKEN_PATH}"
         try:
             response = await self._http.post(
@@ -297,6 +344,7 @@ class HikOpenApiClient:
         allow_auth_retry: bool = True,
     ) -> httpx.Response:
         await self._ensure_token()
+        await self._budget.acquire()
         url = f"{self._base_url}{path}"
         headers = {
             "Content-Type": "application/json",
@@ -319,7 +367,8 @@ class HikOpenApiClient:
             code = _error_code(payload)
             if allow_auth_retry and code in TOKEN_EXPIRED_CODES:
                 logger.info("Hik OpenAPI token rejected ({}), refreshing", code)
-                self._invalidate_token()
+                if headers["Token"] == self._access_token:
+                    self._invalidate_token()
                 await self._ensure_token()
                 return await self._request(method, path, body, allow_auth_retry=False)
             if response.status_code >= 400 or (code and code != "0"):
@@ -696,7 +745,7 @@ def _require_jpeg(body: bytes, serial: str, channel_no: int) -> bytes:
         )
         raise HikOpenApiEncryptedError()
     if body.startswith(JPEG_MAGIC):
-        logger.info(
+        logger.debug(
             "Hik OpenAPI snapshot OK serial={} channel={} bytes={}",
             serial,
             channel_no,
@@ -713,39 +762,65 @@ def _require_jpeg(body: bytes, serial: str, channel_no: int) -> bytes:
     )
 
 
-_client: HikOpenApiClient | None = None
+DEFAULT_TEAM = "waithaispa"
+_clients: dict[str, HikOpenApiClient] = {}
 
 
-def get_hik_openapi_client() -> HikOpenApiClient | None:
-    return _client
-
-
-def get_or_create_hik_openapi_client() -> HikOpenApiClient | None:
-    """Return the process client, creating it from settings when keys exist."""
-    global _client
-    if _client is not None:
-        return _client
+@lru_cache(maxsize=1)
+def configured_teams() -> dict[str, tuple[str, str, str]]:
+    """Only operator-provisioned accounts. No client-supplied keys or URLs."""
     cfg = get_settings()
-    if not hik_openapi_configured(cfg):
+    teams = {}
+    if hik_openapi_configured(cfg):
+        teams[DEFAULT_TEAM] = (cfg.HIK_APP_KEY.strip(), cfg.HIK_APP_SECRET.strip(), cfg.HIK_API_BASE_URL)
+    try:
+        extra = json.loads(cfg.HIK_TEAMS_JSON or "{}")
+        if not isinstance(extra, dict):
+            raise ValueError
+        for team, data in extra.items():
+            if (not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", team)
+                    or team == DEFAULT_TEAM or not isinstance(data, dict)):
+                raise ValueError
+            key, secret = data["app_key"].strip(), data["app_secret"].strip()
+            base_url = normalize_base_url(data.get("base_url", cfg.HIK_API_BASE_URL))
+            if not key or not secret or not base_url.startswith("https://"):
+                raise ValueError
+            if any(info[0] == key for info in teams.values()):
+                raise ValueError
+            teams[team] = (key, secret, base_url)
+    except (AttributeError, TypeError, ValueError, KeyError):
+        logger.error("Invalid HIK_TEAMS_JSON, ignoring extra Hik-Connect teams")
+        return {k: v for k, v in teams.items() if k == DEFAULT_TEAM}
+    return teams
+
+
+def get_hik_openapi_client(team: str = DEFAULT_TEAM) -> HikOpenApiClient | None:
+    return _clients.get(team)
+
+
+def get_or_create_hik_openapi_client(team: str = DEFAULT_TEAM) -> HikOpenApiClient | None:
+    if team in _clients:
+        return _clients[team]
+    credentials = configured_teams().get(team)
+    if not credentials:
         return None
-    _client = HikOpenApiClient(
-        cfg.HIK_APP_KEY,
-        cfg.HIK_APP_SECRET,
-        cfg.HIK_API_BASE_URL,
-    )
-    logger.info("Hik OpenAPI client ready ({})", _client.base_url)
-    return _client
+    key, secret, base_url = credentials
+    shared = redis.from_url(get_settings().REDIS_URL, socket_connect_timeout=2, socket_timeout=2)
+    client = HikOpenApiClient(key, secret, base_url, budget=RequestBudget(shared, key))
+    _clients[team] = client
+    logger.info("Hik OpenAPI client ready for team {}", team)
+    return client
 
 
 def bind_hik_openapi_client(client: HikOpenApiClient | None) -> None:
     """Test hook and explicit replacement. Does not close the previous client."""
-    global _client
-    _client = client
+    if client:
+        _clients[DEFAULT_TEAM] = client
+    else:
+        _clients.pop(DEFAULT_TEAM, None)
 
 
 async def aclose_hik_openapi_client() -> None:
-    global _client
-    client = _client
-    _client = None
-    if client is not None:
-        await client.aclose()
+    clients = list(_clients.values())
+    _clients.clear()
+    await asyncio.gather(*(client.aclose() for client in clients))

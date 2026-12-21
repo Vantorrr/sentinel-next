@@ -2,6 +2,7 @@
 Camera source abstraction.
 
 Supports:
+  - Hik-Connect for Teams JPEG polling
   - RTSP streams (IP cameras)
   - Local webcam (index or /dev/video*)
   - File/URL (for testing)
@@ -27,6 +28,10 @@ from loguru import logger
 
 from sentinel.core.config import get_settings
 from sentinel.pipeline.stream_target import StreamState, redact_text
+from sentinel.services.hikconnect.openapi import (
+    HikOpenApiError,
+    get_or_create_hik_openapi_client,
+)
 
 cfg = get_settings()
 
@@ -49,6 +54,15 @@ class CameraConfig:
     fps_capture: int = 30
     fps_inference: int = 10
     enabled: bool = True
+    source_type: str = "stream"
+    hik_team: str = "waithaispa"
+    hik_serial: str | None = None
+    hik_channel: int | None = None
+    poll_interval_sec: int = 5
+
+    @property
+    def snapshots(self) -> bool:
+        return self.source_type == "hikconnect_openapi"
 
 
 @dataclass
@@ -59,6 +73,7 @@ class CameraFrame:
     timestamp_ms: int
     image: np.ndarray  # BGR HxWx3
     is_demo: bool = False
+    jpeg: bytes | None = None
 
 
 class CameraReader:
@@ -73,6 +88,7 @@ class CameraReader:
         self.state = state or StreamState(status="connecting")
         self.status = CameraStatus.CONNECTING
         self._frame_counter = 0
+        self._preview_due = 0.0
         self._drop_ratio = max(1, config.fps_capture // max(1, config.fps_inference))
         self._reconnect_delay = cfg.CAMERA_RECONNECT_BASE_DELAY
 
@@ -107,6 +123,10 @@ class CameraReader:
 
     async def stream(self) -> AsyncIterator[CameraFrame]:
         """Infinite generator. Reconnects on failure."""
+        if self.config.snapshots:
+            async for frame in self._snapshot_stream():
+                yield frame
+            return
         url = self.config.url.strip()
 
         if url == "demo":
@@ -118,6 +138,14 @@ class CameraReader:
             try:
                 async for frame in self._try_open(url):
                     self._reconnect_delay = cfg.CAMERA_RECONNECT_BASE_DELAY
+                    if time.monotonic() >= self._preview_due:
+                        self._preview_due = time.monotonic() + 5
+                        ok, preview = await asyncio.to_thread(cv2.imencode, ".jpg", frame.image)
+                        if ok:
+                            frame.jpeg = preview.tobytes()
+                            self.state.latest_jpeg = frame.jpeg
+                            self.state.latest_jpeg_at = self.state.last_frame_at
+                            self.state.frame_height, self.state.frame_width = frame.image.shape[:2]
                     yield frame
             except Exception as exc:
                 self._note_offline(exc)
@@ -128,6 +156,93 @@ class CameraReader:
                 )
 
     # ── Internal ───────────────────────────────────────────────────────────────
+
+    async def _snapshot_stream(self) -> AsyncIterator[CameraFrame]:
+        """One outstanding capture per camera. Health never advances on failed frames."""
+        config = self.config
+        failures = 0
+        repeats = 0
+        while True:
+            started = time.monotonic()
+            previous = self.state.status
+            try:
+                cloud = get_or_create_hik_openapi_client(config.hik_team)
+                if not cloud or not config.hik_serial or not config.hik_channel:
+                    raise HikOpenApiError("TOKEN", "Не настроено подключение Hik-Connect")
+                jpeg = await cloud.capture_snapshot(config.hik_serial, config.hik_channel)
+                if jpeg == self.state.latest_jpeg:
+                    # A cached JPEG is not another observation. Only mark an
+                    # outage after consecutive repeats, allowing static scenes.
+                    repeats += 1
+                    if repeats < 3 and previous == "online":
+                        await asyncio.sleep(max(3, config.poll_interval_sec))
+                        continue
+                    raise HikOpenApiError("STALE", "Нет нового кадра")
+                repeats = 0
+                image = await asyncio.to_thread(
+                    cv2.imdecode, np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR
+                )
+                if image is None:
+                    raise HikOpenApiError("NOT_JPEG", "Не удалось декодировать JPEG")
+            except Exception as exc:
+                failures += 1
+                code = exc.code if isinstance(exc, HikOpenApiError) else "OFFLINE"
+                if code in {"OPEN000001", "OPEN000002", "OPEN000006", "OPEN000007"}:
+                    code = "TOKEN"
+                status, error = {
+                    "OPEN000555": ("timeout", "OPEN000555 — регистратор не ответил вовремя"),
+                    "ENCRYPTED": ("encrypted", "Снимок зашифрован регистратором"),
+                    "TOKEN": ("offline", "Не удалось авторизоваться в Hik-Connect"),
+                    "QUOTA": ("offline", "Недоступна общая очередь Hik-Connect"),
+                    "NOT_JPEG": ("offline", "Камера вернула повреждённый снимок"),
+                    "STALE": ("offline", "Камера повторяет прежний снимок"),
+                }.get(code, ("offline", "Не удалось получить снимок с камеры"))
+                delay = min(300, 60 * 2 ** min(failures - 1, 3))
+                changed = (status, error) != (previous, self.state.last_error)
+                self.status = CameraStatus.OFFLINE
+                self.state.status, self.state.last_error = status, error
+                self.state.retry_at = time.monotonic() + delay
+                logger.warning("Camera {}: {}, retry in {}s", config.id, error, delay)
+                if changed:
+                    await self._report_health(code)
+                await asyncio.sleep(delay)
+                continue
+
+            failures = 0
+            self.state.retry_at = 0
+            self.state.latest_jpeg = jpeg
+            self.state.frame_height, self.state.frame_width = image.shape[:2]
+            self._frame_counter += 1
+            self._note_frame(demo=False)
+            self.state.latest_jpeg_at = self.state.last_frame_at
+            frame = CameraFrame(
+                camera_id=config.id, location_id=config.location_id,
+                frame_id=self._frame_counter, timestamp_ms=int(time.time() * 1000),
+                image=image, jpeg=jpeg,
+            )
+            if previous != "online":
+                await self._report_health(None, recovery=previous != "connecting")
+            yield frame
+            await asyncio.sleep(max(0, started + max(3, config.poll_interval_sec) - time.monotonic()))
+
+    async def _report_health(self, code: str | None, *, recovery: bool = True) -> None:
+        from sentinel.core.events import EventBus, EventType, SentinelEvent
+
+        config = self.config
+        try:
+            await EventBus.get().publish(SentinelEvent(
+                type=EventType.CAMERA_OFFLINE if code else EventType.CAMERA_ONLINE,
+                camera_id=config.id, location_id=config.location_id, tenant_id=config.tenant_id,
+                payload={"name": config.name, "status": self.state.status, "code": code,
+                         "frames_received": self.state.frames_received},
+            ))
+            if not recovery:
+                return
+            from sentinel.services.notifications.telegram import camera_health
+
+            await camera_health(config.tenant_id, config.id, self.state.status, code)
+        except Exception as exc:
+            logger.warning("Camera {} notification failed: {}", config.id, type(exc).__name__)
 
     async def _try_open(self, url: str) -> AsyncIterator[CameraFrame]:
         """Try PyAV first, fallback to OpenCV."""

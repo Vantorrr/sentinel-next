@@ -6,12 +6,13 @@ import json
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.core.auth import TenantContext, get_current_tenant
 from sentinel.db.base import get_db
+from sentinel.db.models.camera import CameraRecord
 from sentinel.db.models.zone import Zone, ZoneType
 from sentinel.pipeline.manager import get_manager
 from sentinel.services.llm.redbook import REDBOOK_ZONE_PRESETS, scale_preset_polygon
@@ -24,20 +25,31 @@ SUPERADMIN_TENANT = "__all__"
 class ZoneCreate(BaseModel):
     name: str
     zone_type: ZoneType = ZoneType.CUSTOM
-    polygon: list[list[int]]  # [[x1,y1], [x2,y2], ...]
+    polygon: list[tuple[int, int]] = Field(min_length=3, max_length=128)  # [[x1,y1], [x2,y2], ...]
     staff_required: bool = False
-    max_absence_seconds: int = 180  # Красная книга: ресепшен не бросать
-    max_wait_seconds: int = 60     # Красная книга гл.3: встречать сразу
+    max_absence_seconds: int = Field(default=180, ge=1, le=86400)  # Красная книга: ресепшен не бросать
+    max_wait_seconds: int = Field(default=60, ge=1, le=86400)  # Красная книга гл.3: встречать сразу
 
 
 class ZoneUpdate(BaseModel):
     name: str | None = None
     zone_type: ZoneType | None = None
-    polygon: list[list[int]] | None = None
+    polygon: list[tuple[int, int]] | None = Field(default=None, min_length=3, max_length=128)
     is_active: bool | None = None
     staff_required: bool | None = None
-    max_absence_seconds: int | None = None
-    max_wait_seconds: int | None = None
+    max_absence_seconds: int | None = Field(default=None, ge=1, le=86400)
+    max_wait_seconds: int | None = Field(default=None, ge=1, le=86400)
+
+
+async def _editable_camera_owner(
+    db: AsyncSession, tenant: TenantContext, camera_id: str,
+) -> str:
+    if tenant.role not in {"admin", "superadmin"}:
+        raise HTTPException(403, "Требуются права администратора")
+    camera = await db.get(CameraRecord, camera_id)
+    if not camera or (tenant.role != "superadmin" and camera.tenant_id != tenant.tenant_id):
+        raise HTTPException(404, "Камера не найдена")
+    return camera.tenant_id
 
 
 def _zone_to_dict(z: Zone) -> dict:
@@ -85,8 +97,8 @@ async def list_zones_for_camera(
 
 
 class RedBookPresetBody(BaseModel):
-    frame_width: int = 1920
-    frame_height: int = 1080
+    frame_width: int = Field(default=1920, ge=1, le=16384)
+    frame_height: int = Field(default=1080, ge=1, le=16384)
     replace_existing: bool = False
 
 
@@ -112,12 +124,11 @@ async def create_zone(
     if len(body.polygon) < 3:
         raise HTTPException(422, "Polygon must have at least 3 points")
 
-    if tenant.tenant_id == SUPERADMIN_TENANT:
-        raise HTTPException(400, "Войдите как админ салона, чтобы создавать зоны")
+    owner = await _editable_camera_owner(db, tenant, camera_id)
     zone = Zone(
         id=str(uuid.uuid4()),
         camera_id=camera_id,
-        tenant_id=tenant.tenant_id,
+        tenant_id=owner,
         name=body.name,
         zone_type=body.zone_type,
         polygon=json.dumps(body.polygon),
@@ -143,12 +154,11 @@ async def apply_redbook_presets(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """One-click: создать зоны Вход/Ресепшен/Ожидание по Красной книге."""
-    if tenant.tenant_id == SUPERADMIN_TENANT:
-        raise HTTPException(400, "Войдите как админ салона, чтобы применить пресет зон")
+    owner = await _editable_camera_owner(db, tenant, camera_id)
 
     if body.replace_existing:
         existing = (await db.execute(
-            select(Zone).where(Zone.camera_id == camera_id, Zone.tenant_id == tenant.tenant_id)
+            select(Zone).where(Zone.camera_id == camera_id, Zone.tenant_id == owner)
         )).scalars().all()
         for z in existing:
             await db.delete(z)
@@ -161,7 +171,7 @@ async def apply_redbook_presets(
         zone = Zone(
             id=str(uuid.uuid4()),
             camera_id=camera_id,
-            tenant_id=tenant.tenant_id,
+            tenant_id=owner,
             name=preset["name"],
             zone_type=ZoneType(preset["zone_type"]),
             polygon=json.dumps(poly),
@@ -203,8 +213,9 @@ async def update_zone(
     )).scalar_one_or_none()
     if not zone:
         raise HTTPException(404, "Zone not found")
-    if tenant.tenant_id != SUPERADMIN_TENANT and zone.tenant_id != tenant.tenant_id:
-        raise HTTPException(403, "Access denied")
+    owner = await _editable_camera_owner(db, tenant, zone.camera_id)
+    if owner != zone.tenant_id:
+        raise HTTPException(404, "Зона не найдена")
 
     for field, value in body.model_dump(exclude_none=True).items():
         if field == "polygon":
@@ -234,8 +245,9 @@ async def delete_zone(
     )).scalar_one_or_none()
     if not zone:
         raise HTTPException(404, "Zone not found")
-    if tenant.tenant_id != SUPERADMIN_TENANT and zone.tenant_id != tenant.tenant_id:
-        raise HTTPException(403, "Access denied")
+    owner = await _editable_camera_owner(db, tenant, zone.camera_id)
+    if owner != zone.tenant_id:
+        raise HTTPException(404, "Зона не найдена")
 
     cam_id = zone.camera_id
     await db.delete(zone)
