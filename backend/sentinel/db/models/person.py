@@ -109,6 +109,8 @@ class Alert(Base):
     escalated_level: Mapped[int] = mapped_column(Integer, default=0)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    absence_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    absence_seconds: Mapped[int | None] = mapped_column(Integer)
     # A nullable unique key permits a new episode after a confirmed end.
     active_key: Mapped[str | None] = mapped_column(String(64), unique=True)
     source_event_id: Mapped[str | None] = mapped_column(String(64), unique=True)

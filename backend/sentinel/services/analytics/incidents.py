@@ -22,6 +22,7 @@ from sentinel.core.events import EventBus, EventType, SentinelEvent
 from sentinel.db.base import AsyncSessionLocal
 from sentinel.db.models.person import Alert, AlertReview, Person
 from sentinel.db.models.tenant import Tenant
+from sentinel.services.ai.zone_tracker import EMPTY_CODE, DeskTiming
 from sentinel.services.analytics.evidence import (
     attach_photo,
     evidence_cutoff,
@@ -34,7 +35,7 @@ cfg = get_settings()
 STALE = timedelta(seconds=60)
 TIMERS = {
     EventType.CLIENT_UNATTENDED: "RB-CH3-UNATTENDED",
-    EventType.STAFF_ABSENT: "RB-CH11-RECEPTION-EMPTY",
+    EventType.STAFF_ABSENT: EMPTY_CODE,
 }
 ALERT_EVENTS = {*TIMERS, EventType.FRAUD_ALERT, EventType.ZONE_VIOLATION}
 TRANSITIONS = {
@@ -154,11 +155,37 @@ async def handle_bus_alert(event: SentinelEvent) -> None:
     await _record(event, None, TIMERS.get(event.type), publish=False)
 
 
+def _desk_timing(event: SentinelEvent) -> DeskTiming | None:
+    if event.type != EventType.STAFF_ABSENT or event.payload.get("zone_type") != "reception":
+        return None
+    start = event.payload.get("absence_started_ms")
+    seconds = event.payload.get("absence_seconds")
+    if (type(start) is not int or type(seconds) is not int
+            or not 0 <= start <= event.timestamp_ms
+            or not 0 <= seconds <= min(2_147_483_647, (event.timestamp_ms - start) // 1000)):
+        return None
+    return DeskTiming(start, event.timestamp_ms, seconds * 1000)
+
+
+def _apply_timing(alert: Alert, timing: DeskTiming) -> None:
+    alert.absence_started_at = datetime.fromtimestamp(timing.started_ms / 1000, tz=UTC)
+    alert.absence_seconds = timing.seconds
+    alert.last_seen_at = datetime.fromtimestamp(timing.last_ms / 1000, tz=UTC)
+
+
+async def _expire(db: AsyncSession, alert: Alert) -> None:
+    """Freeze at the last confirmed sample, including when the camera drops out."""
+    alert.ended_at, alert.active_key = alert.last_seen_at, None
+    if alert.absence_seconds is not None:
+        await _queue(db, alert)
+
+
 async def _record(
     event: SentinelEvent, jpeg: bytes | None, code: str | None,
     verdict: dict | None = None, *, publish: bool = True,
 ) -> None:
     observed = datetime.fromtimestamp(event.timestamp_ms / 1000, tz=UTC)
+    timing = _desk_timing(event) if publish and code == EMPTY_CODE else None
     now = datetime.now(UTC)
     if observed > now + timedelta(seconds=10):
         return
@@ -201,13 +228,20 @@ async def _record(
             if observed <= active.last_seen_at:
                 return
             if observed - active.last_seen_at > STALE:
-                active.ended_at, active.active_key = active.last_seen_at, None
+                await _expire(db, active)
                 await db.flush()
                 active = None
 
         if active:
             alert = active
-            alert.last_seen_at = observed
+            if alert.absence_started_at is not None:
+                # Another reader or a restarted timer must not overwrite this series.
+                if (not timing or timing.started_ms != round(alert.absence_started_at.timestamp() * 1000)
+                        or timing.seconds < (alert.absence_seconds or 0)):
+                    return
+                _apply_timing(alert, timing)
+            else:
+                alert.last_seen_at = observed
         else:
             fallback = "high" if event.type == EventType.FRAUD_ALERT else "medium"
             person_id = None
@@ -241,13 +275,15 @@ async def _record(
                 vlm_verdict=verdict, status="disputed" if disputed else "new",
                 created_at=observed, last_seen_at=observed,
             )
+            if timing:
+                _apply_timing(alert, timing)
             db.add(alert)
             await db.flush()
             if jpeg:
                 await attach_photo(alert, jpeg)
         fresh = datetime.now(UTC) - observed <= STALE
         notify = fresh and alert.status == "new" and (not rule or is_open(tenant, datetime.now(UTC)))
-        if notify:
+        if notify or (fresh and alert.absence_seconds is not None and alert.status == "acknowledged"):
             await _queue(db, alert)
 
     if fresh:
@@ -268,12 +304,21 @@ async def _record(
             logger.warning("Could not start web push: {}", type(exc).__name__)
 
 
-async def end_detection(tenant_id: str, camera_id: str, zone_id: str, remark_code: str) -> None:
+async def end_detection(
+    tenant_id: str, camera_id: str, zone_id: str, remark_code: str,
+    *, final: DeskTiming | None = None,
+) -> None:
     """Ending an observation stops escalation without impersonating a human reviewer."""
     key = _key(tenant_id, camera_id, zone_id, remark_code)
     async with AsyncSessionLocal() as db, db.begin():
         alert = await db.scalar(select(Alert).where(Alert.active_key == key).with_for_update())
         if alert:
+            if final and alert.absence_started_at is not None:
+                if final.started_ms != round(alert.absence_started_at.timestamp() * 1000):
+                    return
+                if (alert.last_seen_at and final.last_ms >= round(alert.last_seen_at.timestamp() * 1000)
+                        and final.seconds >= (alert.absence_seconds or 0)):
+                    _apply_timing(alert, final)
             alert.active_key = None
             alert.ended_at = datetime.now(UTC)
             await _queue(db, alert)
@@ -283,9 +328,11 @@ async def end_detection(tenant_id: str, camera_id: str, zone_id: str, remark_cod
 async def cleanup_once() -> None:
     cutoff = evidence_cutoff()
     async with AsyncSessionLocal() as db, db.begin():
-        await db.execute(update(Alert).where(
+        expired = await db.scalars(select(Alert).where(
             Alert.active_key.is_not(None), Alert.last_seen_at < datetime.now(UTC) - STALE,
-        ).values(active_key=None, ended_at=Alert.last_seen_at))
+        ).with_for_update(skip_locked=True))
+        for alert in expired:
+            await _expire(db, alert)
         await db.execute(update(Alert).where(
             Alert.snapshot_key.is_not(None), Alert.created_at <= cutoff,
         ).values(snapshot_key=None, snapshot_url=None))

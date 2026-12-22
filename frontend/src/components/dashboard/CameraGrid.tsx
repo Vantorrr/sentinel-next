@@ -26,7 +26,7 @@ import {
   type HikCamera,
   type HikDevice,
 } from "@/lib/api";
-import { clock, type Salon } from "@/lib/pilot";
+import { clock, deskDuration, type Salon } from "@/lib/pilot";
 import toast from "react-hot-toast";
 import { Modal } from "./OverviewPanel";
 import { PictureFrame, usePreview } from "./Picture";
@@ -80,18 +80,20 @@ function deskStatus(cam: CameraInfo) {
   }
   const { observed_sec: seconds, threshold_sec: threshold, samples } = timer;
   if (![seconds, threshold, samples].every((v) => Number.isFinite(v) && v >= 0)) return null;
-  const count = Math.floor(seconds);
+  const elapsed = deskDuration(Math.floor(seconds));
   const confirmed = timer.state === "confirmed";
   const reason = confirmed
-    ? "ИИ подтвердил отсутствие сотрудника по снимкам."
+    ? "ИИ не видит сотрудника за стойкой. Время без снимков не учитывается."
     : seconds < threshold
       ? "Сотрудника не видно. Для замечания нужен весь интервал без сотрудника."
       : "Для подтверждения нужны новые проверки.";
   return {
     title: confirmed ? "Порог достигнут" : "Идёт отсчёт",
     note: reason,
-    progress: `${count} из ${threshold} с · проверок ${samples}`,
-    badge: confirmed ? null : `${count}/${threshold} с`,
+    progress: confirmed
+      ? `${elapsed} · проверок ${samples}`
+      : `${elapsed} из ${deskDuration(Math.floor(threshold))} · проверок ${samples}`,
+    badge: elapsed,
   };
 }
 

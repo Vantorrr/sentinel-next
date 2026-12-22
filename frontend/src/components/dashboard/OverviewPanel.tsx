@@ -16,6 +16,7 @@ import {
 import {
   clock,
   dayString,
+  deskDuration,
   duration,
   severity,
   statuses,
@@ -203,6 +204,17 @@ function isDeskRemark(item: Remark) {
   return item.remark_code === "RB-CH11-RECEPTION-EMPTY" || item.type === "staff.absent";
 }
 
+function dismissedDesk(item: Remark) {
+  return isDeskRemark(item) && item.status === "false_positive";
+}
+
+function measuredDesk(item: Remark) {
+  // The detector skips gaps and counts from before the first alert. Wall time cannot recover this.
+  const seconds = item.absence_seconds;
+  if (!isDeskRemark(item) || !item.absence_started_at || !item.last_seen_at) return null;
+  return seconds != null && Number.isSafeInteger(seconds) && seconds >= 0 ? deskDuration(seconds) : null;
+}
+
 function isTimer(item: Remark) {
   return isDeskRemark(item) || item.remark_code === "RB-CH3-UNATTENDED" || item.type === "client.unattended";
 }
@@ -235,10 +247,16 @@ function Episode({ item, zone, compact = false }: { item: Remark; zone: string; 
   const desk = isDeskRemark(item);
   const last = item.last_seen_at && at(item.last_seen_at);
   const end = item.ended_at && at(item.ended_at);
+  const dismissed = dismissedDesk(item);
+  const elapsed = measuredDesk(item);
   let seen = last && `Последнее подтверждение в ${last}`;
   let ended = end && (compact ? `С ${end} нет подтверждений ИИ` : `С ${end} ИИ больше не подтверждает нарушение`);
   if (desk) {
-    if (last) seen = compact ? `ИИ счёл стойку пустой в ${last}` : `В ${last} ИИ в последний раз счёл стойку пустой`;
+    if (last) {
+      seen = dismissed
+        ? `Последняя отметка ИИ в ${last}`
+        : compact ? `ИИ счёл стойку пустой в ${last}` : `В ${last} ИИ в последний раз счёл стойку пустой`;
+    }
     if (end) ended = `Наблюдение ИИ завершено в ${end}`;
     // Expiration reuses the last confirmation time. There was no separate observation of a return.
     if (item.last_seen_at && item.ended_at && Date.parse(item.ended_at) === Date.parse(item.last_seen_at)) {
@@ -248,17 +266,36 @@ function Episode({ item, zone, compact = false }: { item: Remark; zone: string; 
   if (compact)
     return (
       <small className="remarkObservation text-slate-600">
-        {ended || seen || "Нет данных о подтверждениях ИИ"}
+        {elapsed ? (
+          <>
+            <span className="font-semibold tabular-nums text-blue-800">{elapsed}</span> по кадрам
+            {end && " · наблюдение завершено"}
+          </>
+        ) : ended || seen || "Нет данных о подтверждениях ИИ"}
       </small>
     );
   return (
     <section className="reviewObservation rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm">
-      <h3 className="mb-1 flex items-center gap-2 font-semibold">
-        <Video size={16} aria-hidden /> Наблюдение ИИ
+      <h3 className="mb-1 flex flex-wrap items-center justify-between gap-x-2 font-semibold">
+        <span className="inline-flex items-center gap-2">
+          <Video size={16} aria-hidden /> Наблюдение ИИ
+        </span>
+        {elapsed && <span className="text-lg font-bold tabular-nums text-blue-800">{elapsed}</span>}
       </h3>
-      {seen && <p>{seen}.</p>}
+      {elapsed && item.absence_started_at ? (
+        <>
+          <p>{dismissed ? "Срабатывание признано ложным." : "На снимках ИИ не видел сотрудника за стойкой."}</p>
+          <p className="tabular-nums">
+            Первая отметка в {at(item.absence_started_at)}. Последняя в {last}.
+          </p>
+        </>
+      ) : seen && <p>{seen}.</p>}
       {ended && <p>{ended}.</p>}
-      {desk && ended && <p>По этим отметкам нельзя определить время ухода и возвращения сотрудника.</p>}
+      {elapsed ? (
+        <p className="muted mt-1 text-xs">
+          Пропуски кадров в расчёт не входят.{!dismissed && " Точное время ухода и возвращения неизвестно."}
+        </p>
+      ) : desk && ended && <p>По этим отметкам нельзя определить время ухода и возвращения сотрудника.</p>}
       {!seen && !ended && <p>Нет данных о последних подтверждениях.</p>}
       {(item.status === "new" || item.status === "acknowledged" || item.status === "disputed") && (
         <p className={"muted mt-1 text-xs" + (ended ? "" : " md:hidden")}>
@@ -376,7 +413,7 @@ export function Remarks({
                     <Picture path={item.snapshot_url} />
                   </span>
                   <div className="remarkText min-w-0 wrap-anywhere">
-                    <strong>{item.title || item.description || item.type}</strong>
+                    <strong>{dismissedDesk(item) ? "Проверка ресепшена" : item.title || item.description || item.type}</strong>
                     <small className="remarkZone">
                       {item.zone_name || cams.find((x) => x.id === item.camera_id)?.name || item.camera_id}
                     </small>
@@ -590,9 +627,10 @@ export function Review({
   const salon = salons.find((s) => s.id === item.tenant_id);
   const zone = item.timezone || salon?.timezone || timezone;
   const timer = isTimer(item);
+  const dismissed = dismissedDesk(item);
   const question = item.remark_code && timerQuestions[item.remark_code];
   return (
-    <Modal title={item.title || "Замечание №" + item.id} close={close}>
+    <Modal title={dismissed ? "Проверка ресепшена" : item.title || "Замечание №" + item.id} close={close}>
       <div className="reviewMeta row flex-wrap">
         <small>{salon?.name || "Мой салон"}</small>
         <small>
@@ -631,10 +669,14 @@ export function Review({
         <strong>
           {item.zone_name || camera?.name} · {severity[item.severity]}
         </strong>
-        {timer && <p className="muted mt-2 text-xs">При создании замечания</p>}
-        <p>{item.description}</p>
+        {!dismissed && !measuredDesk(item) && (
+          <>
+            {timer && <p className="muted mt-2 text-xs">При создании замечания</p>}
+            <p>{item.description}</p>
+          </>
+        )}
       </div>
-      {item.vlm_verdict && (
+      {!dismissed && item.vlm_verdict && (
         <p className="reviewVisual muted">
           Визуальная проверка · {item.vlm_verdict.reason}{" "}
           {item.vlm_verdict.confidence != null && Math.round(item.vlm_verdict.confidence * 100) + "%"}
@@ -642,7 +684,7 @@ export function Review({
       )}
       <div className="notice reviewSource">
         <strong>{item.chapter}</strong> {item.source_ref}
-        <p>{item.action}</p>
+        {!dismissed && <p>{item.action}</p>}
         <small>
           {item.remark_code} ·{" "}
           {["disputed", "false_positive"].includes(item.status) || !item.score_penalty

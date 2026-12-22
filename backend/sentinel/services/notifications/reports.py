@@ -13,7 +13,9 @@ from sentinel.db.models.person import Alert, NarrativeSummary
 from sentinel.db.models.tenant import Tenant
 from sentinel.services.analytics.redbook_stats import aggregate
 from sentinel.services.analytics.rules import is_open
-from sentinel.services.notifications.cards import observation, review_label, safe, utc
+from sentinel.services.notifications.cards import (
+    desk_seconds, dismissed_desk, duration, observation, review_label, safe, utc,
+)
 from sentinel.services.notifications.outbox import FRESH, queue_text
 
 
@@ -76,13 +78,14 @@ def _desk_status(cam: dict, now: datetime) -> str | None:
     seconds, threshold, samples = (timer.get(k) for k in ("observed_sec", "threshold_sec", "samples"))
     if not all(type(v) in (float, int) and 0 <= v < 1_000_000_000 for v in (seconds, threshold, samples)):
         return None
+    observed, limit = duration(int(seconds)), duration(int(threshold))
     if state == "confirmed":
-        reason = "ИИ подтвердил отсутствие сотрудника"
+        reason = f"ИИ не видит сотрудника {observed} · порог {limit}"
     elif seconds < threshold:
-        reason = "сотрудника не видно, порог ещё не достигнут"
+        reason = f"сотрудника не видно · {observed} из {limit}"
     else:
-        reason = "для подтверждения нужны новые проверки"
-    return f"Стойка · {reason} · {int(seconds)} из {int(threshold)} с · проверок {int(samples)}."
+        reason = f"{observed} · для подтверждения нужны новые проверки"
+    return f"Стойка · {reason} · проверок {int(samples)}."
 
 
 def _camera_lines(
@@ -201,8 +204,11 @@ async def incidents(db: AsyncSession, tenant: Tenant, history: bool) -> str:
     zone = ZoneInfo(tenant.timezone)
     for alert in await db.scalars(stmt.order_by(Alert.created_at.desc()).limit(12)):
         local = utc(alert.created_at).astimezone(zone)
-        lines.append(f"\n№{alert.id} · {local:%d.%m %H:%M} · {review_label(alert)}\n"
-                     f"{safe(alert.description or alert.type, 130)}")
+        lines.append(f"\n№{alert.id} · {local:%d.%m %H:%M} · {review_label(alert)}")
+        if desk_seconds(alert) is not None or dismissed_desk(alert):
+            lines.append(safe(alert.zone_name or "Ресепшен", 45))
+        else:
+            lines.append(safe(alert.description or alert.type, 130))
         if detail := observation(alert, zone):
             lines.append(detail)
     if len(lines) == 1:

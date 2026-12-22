@@ -92,6 +92,28 @@ def test_desk_card_does_not_infer_when_someone_returned():
     assert "Эпизод завершён в 12:15:10. Время возвращения неизвестно" in ended
 
 
+def test_desk_caption_uses_observations_across_gaps_and_midnight():
+    tenant = Tenant(name="Тест", timezone="Europe/Moscow")
+    row = incident(now=NOW.replace(hour=21), age=80)
+    row.remark_code = "RB-CH11-RECEPTION-EMPTY"
+    row.title = "Ресепшен без присмотра"
+    row.description = "Сотрудника нет 3 мин"
+    row.action = "Проверьте стойку"
+    row.absence_started_at = row.last_seen_at - timedelta(seconds=3744)
+    row.absence_seconds = 3727
+    row.ended_at = row.last_seen_at
+    caption = cards.caption(row, tenant, "Вход")
+    assert "ИИ не видел сотрудника · 1 ч 02 мин 07 с" in caption
+    assert "21.12 23:12:36 — 22.12 00:15:00" in caption and caption.count("00:15:00") == 1
+    assert "Паузы не входят" in caption and "Новых подтверждений нет" in caption
+    assert "Проверьте стойку" in caption and row.description not in caption
+    assert outbox.level_due(row, row.last_seen_at) is None
+    row.status = "false_positive"
+    rejected = cards.caption(row, tenant, "Вход")
+    assert "Ложное срабатывание" in rejected and "Наблюдение ИИ" in rejected
+    assert not any(part in rejected for part in (row.title, row.description, row.action, "сотрудника"))
+
+
 def test_daily_windows_exclude_breaks():
     tenant = Tenant(is_active=True, timezone="Europe/Moscow", schedule=default_schedule())
     tenant.schedule["0"] = [["10:00", "12:30"], ["13:30", "22:00"]]
@@ -274,6 +296,53 @@ async def test_send_escalate_authorize_and_edit(tg):
     await outbox.deliver_one(tg.api)
     last = tg.api.call.await_args
     assert last.args[0] == "editMessageCaption" and "Ложное срабатывание" in last.kwargs["caption"]
+
+
+async def test_desk_card_edits_only_on_observed_minute_then_final_frame(tg, monkeypatch):
+    start = tg.now.replace(hour=9, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    clock = SimpleNamespace(now=lambda tz: start)
+    monkeypatch.setattr(outbox, "datetime", clock)
+    monkeypatch.setattr(reports, "datetime", clock)
+
+    async def observe(age, seconds, *, ended=False):
+        observed = start + timedelta(seconds=age)
+        clock.now = lambda tz: observed
+        async with tg.sessions.begin() as db:
+            row = await db.get(Alert, tg.alert_id)
+            row.remark_code = "RB-CH11-RECEPTION-EMPTY"
+            row.description = "ИИ не увидел сотрудника за 3 мин."
+            row.created_at = start
+            row.absence_started_at = start - timedelta(seconds=180)
+            row.absence_seconds = seconds
+            row.last_seen_at = observed
+            # The first three minutes must not advance escalation.
+            assert outbox.level_due(row, observed) == 0
+            if ended:
+                row.ended_at = observed + timedelta(seconds=9)
+            await outbox.queue_incident(db, row)
+        while await outbox.deliver_one(tg.api):
+            pass
+
+    await observe(0, 180)
+    await observe(60, 235)  # five-second interruption, same observed minute
+    tg.api.call.assert_awaited_once()
+    initial = tg.api.call.await_args.kwargs["caption"]
+    assert "ИИ не видел сотрудника · 3 мин 00 с" in initial
+    assert "После первого сообщения" not in initial
+    await observe(72, 247)
+    assert "4 мин 07 с" in tg.api.call.await_args.kwargs["caption"]
+    await observe(84, 259)
+    await observe(96, 271, ended=True)
+    calls = tg.api.call.await_args_list
+    assert [c.args[0] for c in calls] == ["sendPhoto", "editMessageCaption", "editMessageCaption"]
+    assert all(c.kwargs["message_id"] == 99 for c in calls[1:])
+    final = calls[-1].kwargs["caption"]
+    assert "4 мин 31 с" in final and "Наблюдение завершено" in final
+    async with tg.sessions() as db:
+        tenant = await db.get(Tenant, "a")
+        for history in (False, True):
+            report = await reports.incidents(db, tenant, history)
+            assert "4 мин 31 с" in report and "за 3 мин" not in report
 
 
 async def test_multiple_roles_share_one_card_with_local_escalation_time(tg, monkeypatch):

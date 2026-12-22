@@ -44,6 +44,18 @@ class ZoneConfig:
     max_wait_seconds: int = 60
 
 
+@dataclass(frozen=True)
+class DeskTiming:
+    """Only adjacent matching samples contribute time. The first timestamp never shifts."""
+    started_ms: int
+    last_ms: int
+    observed_ms: int
+
+    @property
+    def seconds(self) -> int:
+        return self.observed_ms // 1000
+
+
 @dataclass
 class Observation:
     """A positive interval. A missed inference is never a negative observation."""
@@ -51,6 +63,18 @@ class Observation:
     samples: int = 0
     misses: int = 0
     sent: float | None = None
+    desk: DeskTiming | None = None
+
+    def measure_desk(self, now: float) -> DeskTiming:
+        # observe() runs first. Zero samples after a pause or an uncertain
+        # frame means that the next match anchors a new segment of this episode.
+        stamp = round(now * 1000)
+        if self.desk is None:
+            self.desk = DeskTiming(stamp, stamp, 0)
+        else:
+            delta = stamp - self.desk.last_ms if self.samples > 1 else 0
+            self.desk = DeskTiming(self.desk.started_ms, stamp, self.desk.observed_ms + delta)
+        return self.desk
 
     def skip_interval(self, seconds: float) -> None:
         """Preserve observed time and any active incident, require fresh evidence."""
@@ -74,6 +98,7 @@ class Observation:
         self.misses = 0
         if self.since is None:
             self.since = now
+            self.desk = None
         self.samples += 1
         if self.samples < 3 or now - self.since < threshold:
             return False, False
@@ -185,11 +210,16 @@ class ZoneTracker:
 
     def reset(self) -> None:
         self._last: float | None = None
+        self._confirmed_desks: dict[str, DeskTiming] = {}
         self.last_timer_check: float | None = None
         self.checked_timers: set[str] = set()
         self._reception_timers: list[dict[str, Any]] = []
         self._zone_states = {zid: ZoneState() for zid in self._zones}
         self._entries: dict[tuple[str, str], float] = {}
+
+    def take_final_desk_timing(self, zone_id: str) -> DeskTiming | None:
+        """Include confirmed frames between the last throttled event and recovery."""
+        return self._confirmed_desks.pop(zone_id, None)
 
     def pause(self) -> None:
         """Break all observations on an outage, retaining only the configured threshold."""
@@ -292,15 +322,17 @@ class ZoneTracker:
             absence = enabled and not on_duty and not uncertain
             limit = absence_rule.get("params_json", {}).get("max_absence_seconds", zone.max_absence_seconds)
             emit, ended = state.absence.observe(absence, now, limit)
+            timing = None
             if enabled and zone.zone_type == "reception":
-                since = state.absence.since
-                observed = int(now - since) if absence and since is not None else 0
+                timing = state.absence.measure_desk(now) if absence else None
+                observed = timing.seconds if timing else 0
                 if on_duty:
                     status = "occupied"
                 elif uncertain:
                     status = "uncertain"
-                elif state.absence.samples >= 3 and observed >= limit:
+                elif timing and state.absence.samples >= 3 and observed >= limit:
                     status = "confirmed"
+                    self._confirmed_desks[zone.id] = timing
                 else:
                     status = "counting"
                 self._reception_timers.append({
@@ -310,11 +342,18 @@ class ZoneTracker:
             if ended:
                 self.ended.append((zone.id, EMPTY_CODE))
             if emit and state.absence.since is not None:
+                # Retain the legacy timer value for existing event consumers.
                 minutes = round((now - state.absence.since) / 60, 1)
-                remark = remark_staff_absent(zone_name=zone.name, absence_min=minutes)
+                remark = remark_staff_absent(
+                    zone_name=zone.name,
+                    absence_min=round(timing.seconds / 60, 1) if timing else minutes,
+                )
+                measurement = {
+                    "absence_started_ms": timing.started_ms, "absence_seconds": timing.seconds,
+                } if timing else {}
                 events.append(self._event(
                     EventType.STAFF_ABSENT, zone, now, absence_minutes=minutes,
-                    samples=state.absence.samples, **remark.to_payload(),
+                    samples=state.absence.samples, **measurement, **remark.to_payload(),
                 ))
 
             if zone.zone_type not in GUEST_ZONES:

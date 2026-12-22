@@ -30,7 +30,7 @@ from sentinel.pipeline.stream_target import redact_text
 from sentinel.services.ai.detection import DetectionResult, DetectionService
 from sentinel.services.ai.face_reid import FaceReIDService, Identity
 from sentinel.services.ai.tracking import TrackingService
-from sentinel.services.ai.zone_tracker import ZoneTracker
+from sentinel.services.ai.zone_tracker import EMPTY_CODE, ZoneTracker
 from sentinel.services.analytics.heatmap import HeatmapService
 
 cfg = get_settings()
@@ -150,7 +150,8 @@ class CameraProcessor:
         if self.reader.config.snapshots:
             self._last_snapshot_id = frame.frame_id
         for zone_id, code in tracker.ended:
-            await end_detection(self.tenant_id, self.camera_id, zone_id, code)
+            final = tracker.take_final_desk_timing(zone_id) if code == EMPTY_CODE else None
+            await end_detection(self.tenant_id, self.camera_id, zone_id, code, final=final)
         jpeg = frame.jpeg
         if jpeg is None and (tracker.arrivals or any(
             event.type in {EventType.CLIENT_UNATTENDED, EventType.STAFF_ABSENT} for event in events

@@ -45,9 +45,51 @@ def test_reception_preserves_observed_time_but_requires_three_new_frames(delay, 
     event, = _frame(tracker, resumed + 10)
     assert event.type == EventType.STAFF_ABSENT
     assert event.payload["absence_minutes"] == 3.1
+    assert event.payload["absence_started_ms"] == 0
+    assert event.payload["absence_seconds"] == 185
     assert tracker.reception_timer() == {
         "state": "confirmed", "observed_sec": 185, "threshold_sec": 180, "samples": 3,
     }
+
+
+def test_final_time_includes_the_last_positive_frame_between_reconfirmations():
+    tracker = _tracker(RECEPTION)
+    for second in range(0, 180, 5):
+        assert not _frame(tracker, second)
+    first, = _frame(tracker, 180)
+    assert first.payload["absence_seconds"] == 180
+    for second in (185, 190):
+        assert not _frame(tracker, second)
+    for second in (195, 200):
+        assert not _frame(tracker, second, person=STAFF)
+    assert tracker.ended == [("r", EMPTY_CODE)]
+    timing = tracker.take_final_desk_timing("r")
+    assert (timing.started_ms, timing.last_ms, timing.seconds) == (0, 190000, 190)
+    assert tracker.take_final_desk_timing("r") is None
+    for second in range(205, 385, 5):
+        assert not _frame(tracker, second)
+    again, = _frame(tracker, 385)
+    assert again.payload["absence_started_ms"] == 205000
+    assert again.payload["absence_seconds"] == 180
+
+
+def test_desk_time_does_not_count_an_uncertain_segment_or_rearm_early():
+    tracker = _tracker(replace(RECEPTION, max_absence_seconds=10))
+    for second in (0, 5, 10):
+        _frame(tracker, second)
+    assert not _frame(tracker, 15, person=STAFF)
+    assert not _frame(tracker, 20)
+    assert not _frame(tracker, 25)
+    continued, = _frame(tracker, 30)
+    assert continued.payload["absence_started_ms"] == 0
+    assert continued.payload["absence_seconds"] == 20
+    assert tracker.reception_timer()["observed_sec"] == 20
+    assert not _frame(tracker, 38, gap=True)
+    for second in (43, 48):
+        assert not _frame(tracker, second, person=STAFF)
+    # One fresh sample after an outage is not a new confirmation.
+    final = tracker.take_final_desk_timing("r")
+    assert (final.seconds, final.last_ms) == (20, 30000)
 
 
 def test_multiple_recoveries_preserve_only_observed_seconds():

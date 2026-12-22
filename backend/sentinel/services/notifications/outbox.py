@@ -19,7 +19,9 @@ from sentinel.db.models.person import Alert
 from sentinel.db.models.tenant import Tenant
 from sentinel.services.analytics.evidence import read_photo
 from sentinel.services.analytics.rules import is_open
-from sentinel.services.notifications.cards import LABELS, caption, controls, elapsed, safe, utc
+from sentinel.services.notifications.cards import (
+    LABELS, caption, controls, desk_seconds, elapsed, safe, utc,
+)
 from sentinel.services.notifications.client import TelegramAPI, TelegramError
 
 cfg = get_settings()
@@ -63,7 +65,8 @@ async def queue_incident(db: AsyncSession, alert: Alert) -> None:
     now = datetime.now(UTC)
     level = level_due(alert, now)
     # Refresh the original messages instead of repeatedly pinging a chat.
-    bucket = elapsed(alert) // 300
+    seconds = desk_seconds(alert)
+    bucket = seconds // 60 if seconds is not None else elapsed(alert) // 300
     revision = f"{alert.status}:{bool(alert.ended_at)}:{bucket}:{level}"
     await db.execute(
         update(Job)

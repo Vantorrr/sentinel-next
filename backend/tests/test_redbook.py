@@ -22,6 +22,7 @@ from sentinel.db.models.camera import CameraRecord
 from sentinel.db.models.person import Alert
 from sentinel.db.models.tenant import Tenant, default_schedule
 from sentinel.services import push
+from sentinel.services.ai.zone_tracker import EMPTY_CODE, DeskTiming
 from sentinel.services.analytics import incidents, rules
 from sentinel.services.analytics.evidence import attach_photo, evidence_cutoff, purge_expired_files
 from sentinel.services.analytics.rules import RuleChange, Schedule, is_open
@@ -145,6 +146,62 @@ async def pilot(tmp_path, monkeypatch):
 BASE = "/api/v1/analytics"
 BOOK = BASE + "/redbook"
 ALERTS = BASE + "/alerts"
+
+
+def desk_event(pilot, start_ms, elapsed, measured):
+    return pilot.event(
+        type=EventType.STAFF_ABSENT, timestamp_ms=start_ms + elapsed * 1000,
+        payload={"zone_id": "desk", "zone_type": "reception", "zone_name": "Стойка",
+                 "absence_started_ms": start_ms, "absence_seconds": measured},
+    )
+
+
+async def test_observed_absence_includes_pre_alert_and_excludes_gaps_through_recovery(pilot):
+    start = int(datetime.now(UTC).timestamp() * 1000) - 235_000
+    await incidents.handle_detection(desk_event(pilot, start, 190, 180), JPEG)
+    row, = (await pilot.client.get(ALERTS, params={"start": "2020-01-01"})).json()
+    assert row["absence_seconds"] == 180
+    assert datetime.fromisoformat(row["absence_started_at"]) == datetime.fromtimestamp(start/1000, UTC)
+    assert datetime.fromisoformat(row["created_at"]) == datetime.fromtimestamp(start/1000+190, UTC)
+    item = f"{ALERTS}/{row['id']}"
+    await pilot.client.patch(item, json={"status": "acknowledged"})
+    incidents._queue.reset_mock()
+    await incidents.handle_detection(desk_event(pilot, start, 215, 195))
+    incidents._queue.assert_awaited_once()
+    # A decreasing timer or another reader's series cannot overwrite the measurement.
+    await incidents.handle_detection(desk_event(pilot, start, 220, 190))
+    await incidents.handle_detection(desk_event(pilot, start+2000, 220, 200))
+    assert (await pilot.client.get(item)).json()["absence_seconds"] == 195
+    final = DeskTiming(start, start + 225000, 205000)
+    await incidents.end_detection(pilot.salon, pilot.camera, "desk", EMPTY_CODE, final=final)
+    ended = (await pilot.client.get(item)).json()
+    assert ended["status"] == "acknowledged" and ended["ended_at"]
+    assert ended["absence_seconds"] == 205 and ended["snapshot_url"] == row["snapshot_url"]
+    assert datetime.fromisoformat(ended["last_seen_at"]) == datetime.fromtimestamp(start/1000+225, UTC)
+    push.deliver.assert_awaited_once()
+    EventBus.get().publish.assert_awaited_once()
+
+
+@pytest.mark.parametrize("cleanup", [True, False])
+async def test_expired_desk_episode_queues_a_final_edit_at_last_measurement(pilot, cleanup):
+    start = int(datetime.now(UTC).timestamp() * 1000) - 490_000
+    await incidents.handle_detection(desk_event(pilot, start, 210, 192))
+    incidents._queue.reset_mock()
+    if cleanup:
+        await incidents.cleanup_once()
+    else:
+        await incidents.handle_detection(desk_event(pilot, start+300000, 180, 180))
+    expired = incidents._queue.await_args_list[0].args[1]
+    assert expired.ended_at == expired.last_seen_at and expired.active_key is None
+    assert expired.absence_seconds == 192
+    assert incidents._queue.await_count == (1 if cleanup else 2)
+
+
+async def test_legacy_and_invalid_durations_are_unknown(pilot):
+    start = int(datetime.now(UTC).timestamp() * 1000) - 200000
+    await incidents.handle_detection(desk_event(pilot, start, 190, 999))
+    row, = (await pilot.client.get(ALERTS, params={"start": "2020-01-01"})).json()
+    assert row["absence_seconds"] is None and row["absence_started_at"] is None
 
 
 async def test_incident_lifecycle_photo_isolation_and_score(pilot):

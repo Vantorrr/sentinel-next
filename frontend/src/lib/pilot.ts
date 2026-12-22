@@ -19,6 +19,8 @@ export type Remark = Alert & {
   escalated_level: number;
   last_seen_at?: string | null;
   ended_at?: string | null;
+  absence_started_at?: string | null;
+  absence_seconds?: number | null;
   score_penalty: number;
   vlm_verdict?: { status: string; confidence?: number; reason: string };
 };
@@ -90,4 +92,11 @@ export function duration(seconds?: number | null) {
   if (seconds == null) return "—";
   const n = Math.round(seconds);
   return [Math.floor(n / 60), n % 60].map((x) => String(x).padStart(2, "0")).join(":");
+}
+export function deskDuration(seconds: number) {
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  if (!hours && !minutes) return `${seconds} с`;
+  const prefix = hours ? `${hours} ч ${String(minutes).padStart(2, "0")}` : minutes;
+  return `${prefix} мин ${String(seconds % 60).padStart(2, "0")} с`;
 }

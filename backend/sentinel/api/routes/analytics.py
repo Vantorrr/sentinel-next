@@ -115,7 +115,7 @@ def _serialize(row: Alert) -> dict:
         "description", "acknowledged", "created_at", "remark_code", "chapter", "source_ref", "action", "title",
         "zone_id", "zone_name", "status", "resolved_by", "resolved_at", "resolution_note",
         "escalated_level", "acknowledged_by", "acknowledged_at", "last_seen_at", "ended_at",
-        "score_penalty", "vlm_verdict",
+        "score_penalty", "vlm_verdict", "absence_started_at", "absence_seconds",
     )
     return {
         **{field: getattr(row, field) for field in public},
