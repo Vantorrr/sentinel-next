@@ -199,13 +199,12 @@ export function Metrics({
   );
 }
 
+function isDeskRemark(item: Remark) {
+  return item.remark_code === "RB-CH11-RECEPTION-EMPTY" || item.type === "staff.absent";
+}
+
 function isTimer(item: Remark) {
-  return (
-    item.remark_code === "RB-CH3-UNATTENDED" ||
-    item.remark_code === "RB-CH11-RECEPTION-EMPTY" ||
-    item.type === "client.unattended" ||
-    item.type === "staff.absent"
-  );
+  return isDeskRemark(item) || item.remark_code === "RB-CH3-UNATTENDED" || item.type === "client.unattended";
 }
 
 function ReviewStatus({ item }: { item: Remark }) {
@@ -233,14 +232,23 @@ function localTime(at: string, start: string, timeZone: string, seconds = true) 
 
 function Episode({ item, zone, compact = false }: { item: Remark; zone: string; compact?: boolean }) {
   const at = (stamp: string) => localTime(stamp, item.created_at, zone, !compact);
-  const seen = item.last_seen_at ? "Последнее подтверждение в " + at(item.last_seen_at) : null;
-  const ended = item.ended_at ? "С " + at(item.ended_at) + " ИИ больше не подтверждает нарушение" : null;
+  const desk = isDeskRemark(item);
+  const last = item.last_seen_at && at(item.last_seen_at);
+  const end = item.ended_at && at(item.ended_at);
+  let seen = last && `Последнее подтверждение в ${last}`;
+  let ended = end && (compact ? `С ${end} нет подтверждений ИИ` : `С ${end} ИИ больше не подтверждает нарушение`);
+  if (desk) {
+    if (last) seen = compact ? `ИИ счёл стойку пустой в ${last}` : `В ${last} ИИ в последний раз счёл стойку пустой`;
+    if (end) ended = `Наблюдение ИИ завершено в ${end}`;
+    // Expiration reuses the last confirmation time. There was no separate observation of a return.
+    if (item.last_seen_at && item.ended_at && Date.parse(item.ended_at) === Date.parse(item.last_seen_at)) {
+      ended = compact ? `После ${last} нет новых подтверждений` : "Новых подтверждений нет";
+    }
+  }
   if (compact)
     return (
       <small className="remarkObservation text-slate-600">
-        {item.ended_at
-          ? "С " + at(item.ended_at) + " нет подтверждений ИИ"
-          : seen || "Нет данных о подтверждениях ИИ"}
+        {ended || seen || "Нет данных о подтверждениях ИИ"}
       </small>
     );
   return (
@@ -248,8 +256,9 @@ function Episode({ item, zone, compact = false }: { item: Remark; zone: string; 
       <h3 className="mb-1 flex items-center gap-2 font-semibold">
         <Video size={16} aria-hidden /> Наблюдение ИИ
       </h3>
-      {seen && <p>{seen}</p>}
+      {seen && <p>{seen}.</p>}
       {ended && <p>{ended}.</p>}
+      {desk && ended && <p>По этим отметкам нельзя определить время ухода и возвращения сотрудника.</p>}
       {!seen && !ended && <p>Нет данных о последних подтверждениях.</p>}
       {(item.status === "new" || item.status === "acknowledged" || item.status === "disputed") && (
         <p className={"muted mt-1 text-xs" + (ended ? "" : " md:hidden")}>
@@ -609,9 +618,12 @@ export function Review({
         {item.resolved_at && <p>Решение принято в {localTime(item.resolved_at, item.created_at, zone)}</p>}
       </section>
       {item.snapshot_url ? (
-        <div className="reviewEvidence evidence">
-          <Picture path={item.snapshot_url} />
-        </div>
+        <figure className="shrink-0">
+          <div className="reviewEvidence evidence">
+            <Picture path={item.snapshot_url} />
+          </div>
+          {isDeskRemark(item) && <figcaption className="muted mt-1 text-xs">Снимок при создании замечания</figcaption>}
+        </figure>
       ) : (
         <p className="muted">Снимок недоступен или срок хранения истёк.</p>
       )}

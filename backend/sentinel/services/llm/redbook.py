@@ -107,8 +107,8 @@ def remark_staff_absent(*, zone_name: str, absence_min: float) -> RedBookRemark:
         title="Ресепшен без Администратора",
         severity="high",
         description=(
-            f"Замечание: зона «{zone_name}» без персонала {absence_min} мин. "
-            f"За стойкой может остаться мастер. Проверьте подмену."
+            f"ИИ не увидел сотрудника в зоне «{zone_name}» за {absence_min:g} мин. "
+            "Проверьте снимок и уточните, кто за стойкой."
         ),
         action="Обеспечьте присутствие администратора или мастера у стойки.",
         telegram_emoji="🟠",

@@ -70,7 +70,7 @@ def _desk_status(cam: dict, now: datetime) -> str | None:
     if state == "occupied":
         return "Стойка · ИИ видит сотрудника, отсчёт не идёт."
     if state == "uncertain":
-        return "Стойка · роль человека неясна, отсутствие не засчитывается."
+        return "Стойка может быть занята · отсутствие не засчитывается."
     if state not in ("counting", "confirmed"):
         return None
     seconds, threshold, samples = (timer.get(k) for k in ("observed_sec", "threshold_sec", "samples"))

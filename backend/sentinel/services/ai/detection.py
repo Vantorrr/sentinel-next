@@ -12,6 +12,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
+import cv2
 import numpy as np
 from loguru import logger
 
@@ -21,6 +22,9 @@ cfg = get_settings()
 
 PERSON_CLASS_ID = 0
 RELEVANT_CLASSES = {0: "person"}
+# A weak candidate can veto an absence, never establish a person's role.
+DESK_CANDIDATE_CONFIDENCE = 0.15
+DESK_IMAGE_SIZE = 640
 
 
 @dataclass
@@ -82,15 +86,57 @@ class DetectionService:
 
         return results
 
-    def _run_inference(self, image: np.ndarray) -> list[DetectionResult]:
+    async def desk_person_possible(
+        self, image: np.ndarray, polygons: list[list[tuple[int, int]]],
+    ) -> bool:
+        """Check the same snapshot privately, serialized with full-frame inference."""
+        if not self._ready or self._model is None:
+            raise RuntimeError("Detection model unavailable")
+        return await asyncio.get_running_loop().run_in_executor(
+            self._executor, self._check_desk, image, polygons,
+        )
+
+    def _check_desk(
+        self, image: np.ndarray, polygons: list[list[tuple[int, int]]],
+    ) -> bool:
+        # One padded crop across all desks bounds the work to two extra passes.
+        # A figure reclining sideways can be missed entirely in the wide shot.
+        contours = [np.asarray(p, dtype=np.int32) for p in polygons]
+        height, width = image.shape[:2]
+        if not contours or any(
+            len(p) < 3 or not cv2.contourArea(p)
+            or p.min() < 0 or p[:, 0].max() > width or p[:, 1].max() > height
+            for p in contours
+        ):
+            raise ValueError("Desk calibration does not fit the snapshot")
+        x, y, w, h = cv2.boundingRect(np.concatenate(contours))
+        pad = round(0.16 * max(w, h))
+        left, top = max(0, x - pad), max(0, y - pad)
+        crop = image[top:y + h + pad, left:x + w + pad]
+        for sideways in (True, False):
+            view = np.ascontiguousarray(np.rot90(crop) if sideways else crop)
+            candidates = self._run_inference(
+                view, confidence=DESK_CANDIDATE_CONFIDENCE, size=DESK_IMAGE_SIZE,
+            )
+            for person in candidates:
+                # YOLO centres are continuous box coordinates, not pixel indices.
+                cx, cy = (crop.shape[1] - person.cy, person.cx) if sideways else (person.cx, person.cy)
+                point = (float(left + cx), float(top + cy))
+                if any(cv2.pointPolygonTest(p, point, False) >= 0 for p in contours):
+                    return True
+        return False
+
+    def _run_inference(
+        self, image: np.ndarray, *, confidence: float | None = None, size: int | None = None,
+    ) -> list[DetectionResult]:
         results = self._model(
             image,
             device=cfg.YOLO_DEVICE,
-            conf=cfg.YOLO_CONFIDENCE,
+            conf=cfg.YOLO_CONFIDENCE if confidence is None else confidence,
             iou=cfg.YOLO_IOU,
             classes=[PERSON_CLASS_ID],
             verbose=False,
-            imgsz=cfg.YOLO_IMGSZ,
+            imgsz=cfg.YOLO_IMGSZ if size is None else size,
         )
         detections: list[DetectionResult] = []
         for r in results:

@@ -74,8 +74,8 @@ function deskStatus(cam: CameraInfo) {
   }
   if (timer.state === "uncertain") {
     return {
-      title: "Роль человека неясна",
-      note: "ИИ видит человека у стойки. Пока его роль неясна, отсутствие сотрудника не засчитывается.",
+      title: "Стойка может быть занята",
+      note: "ИИ не уверен, есть ли сотрудник у стойки. Отсчёт отсутствия не идёт.",
     };
   }
   const { observed_sec: seconds, threshold_sec: threshold, samples } = timer;

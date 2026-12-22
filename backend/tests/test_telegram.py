@@ -78,6 +78,20 @@ def test_card_caption_and_actions(monkeypatch):
     assert cards.controls(row)["inline_keyboard"] == rows[-1:]
 
 
+def test_desk_card_does_not_infer_when_someone_returned():
+    row = incident(age=180)
+    row.remark_code = "RB-CH11-RECEPTION-EMPTY"
+    tenant = Tenant(name="Тест", timezone="Europe/Moscow")
+    row.ended_at = NOW
+    expired = cards.caption(row, tenant, "Стойка")
+    assert "После 12:15:00 новых подтверждений нет" in expired
+    assert expired.count("12:15:00") == 1
+    row.ended_at = NOW + timedelta(seconds=10)
+    ended = cards.caption(row, tenant, "Стойка")
+    assert "Последняя отметка ИИ в 12:15:00" in ended
+    assert "Эпизод завершён в 12:15:10. Время возвращения неизвестно" in ended
+
+
 def test_daily_windows_exclude_breaks():
     tenant = Tenant(is_active=True, timezone="Europe/Moscow", schedule=default_schedule())
     tenant.schedule["0"] = [["10:00", "12:30"], ["13:30", "22:00"]]

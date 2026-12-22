@@ -128,15 +128,24 @@ class CameraProcessor:
         if time.monotonic() >= self._refresh_after:
             self._policy = await load_policy(self.tenant_id, self.camera_id)
             self._refresh_after = time.monotonic() + 4
-        if self.reader.config.snapshots and self.reader.state.status != "online":
-            tracker.pause()
-            return
+        desk_uncertain = False
+        if self.reader.config.snapshots:
+            if self.reader.state.status != "online":
+                tracker.pause()
+                return
+            polygons = tracker.desk_check_polygons(tracks, known, self._policy)
+            if polygons:
+                desk_uncertain = await self.detection.desk_person_possible(frame.image, polygons)
+                if self.reader.state.status != "online":
+                    tracker.pause()
+                    return
         skipped = self.reader.config.snapshots and self._last_snapshot_id is not None and (
             frame.frame_id != self._last_snapshot_id + 1
         )
         events = tracker.update(
             tracks, known, policy=self._policy, timestamp_ms=frame.timestamp_ms,
             frame_width=frame.image.shape[1], snapshot_gap=frame.snapshot_gap or skipped,
+            desk_uncertain=desk_uncertain,
         )
         if self.reader.config.snapshots:
             self._last_snapshot_id = frame.frame_id

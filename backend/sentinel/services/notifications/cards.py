@@ -50,6 +50,12 @@ def review_label(alert: Alert) -> str:
 def observation(alert: Alert, zone: ZoneInfo) -> str:
     if alert.ended_at:
         end = utc(alert.ended_at).astimezone(zone)
+        if alert.remark_code == "RB-CH11-RECEPTION-EMPTY" and alert.last_seen_at:
+            last = utc(alert.last_seen_at).astimezone(zone)
+            if last == end:
+                return f"После {last:%H:%M:%S} новых подтверждений нет. Возвращение не зафиксировано."
+            return (f"Последняя отметка ИИ в {last:%H:%M:%S}. Эпизод завершён в {end:%H:%M:%S}. "
+                    "Время возвращения неизвестно.")
         return f"С {end:%H:%M} ИИ больше не подтверждает нарушение"
     if alert.status in ("new", "acknowledged") and elapsed(alert) >= 60:
         return f"После первого сообщения прошло {elapsed(alert) // 60} мин"

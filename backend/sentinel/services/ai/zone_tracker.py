@@ -139,7 +139,49 @@ class ZoneTracker:
     def reload_zones(self, zones: list[ZoneConfig]) -> None:
         self._zones = {z.id: z for z in zones}
         self._desks = [z for z in zones if z.zone_type == "staff_desk"]
+        self._guard_desk = self._sparse and bool(self._desks) and any(
+            z.zone_type == "reception" and z.staff_required for z in zones
+        )
         self.reset()
+
+    def _at_desk(self, track: Any) -> bool:
+        return any(_point_in_polygon(track.cx, track.cy, z.polygon) for z in self._desks)
+
+    def _role(self, track: Any, known: dict, guard: bool) -> str:
+        identity = known.get(str(track.track_id), {})
+        role = identity.get("category", "new")
+        if role != "new" or identity.get("person_id"):
+            return role
+        if self._at_desk(track):
+            return "staff"
+        if guard and self._near_desk_edge(track):
+            return "uncertain"
+        return role
+
+    def _near_desk_edge(self, track: Any) -> bool:
+        """A centre just across the line is insufficient evidence of a guest."""
+        box = getattr(track, "bbox", None)
+        if box is None:
+            return False
+        margin = 0.2 * min(box[2] - box[0], box[3] - box[1])
+        return margin > 0 and any(
+            _point_in_polygon(track.cx + dx, track.cy + dy, desk.polygon)
+            for dx, dy in ((margin, 0), (-margin, 0), (0, margin), (0, -margin))
+            for desk in self._desks
+        )
+
+    def desk_check_polygons(
+        self, tracks: list[Any], known: dict, policy: dict | None,
+    ) -> list[list[tuple[int, int]]]:
+        if not self._guard_desk or not policy or not policy["open"]:
+            return []
+        if not policy["rules"].get(EMPTY_CODE, {}).get("enabled"):
+            return []
+        for track in tracks:
+            role = self._role(track, known, guard=True)
+            if role == "uncertain" or (role == "staff" and self._at_desk(track)):
+                return []
+        return [desk.polygon for desk in self._desks]
 
     def reset(self) -> None:
         self._last: float | None = None
@@ -198,7 +240,7 @@ class ZoneTracker:
     def update(
         self, tracks: list[Any], known_identities: dict[str, dict[str, Any]],
         *, timestamp_ms: int | None = None, policy: dict | None = None, frame_width: int = 1920,
-        snapshot_gap: bool = False,
+        snapshot_gap: bool = False, desk_uncertain: bool = False,
     ) -> list[SentinelEvent]:
         now = timestamp_ms / 1000 if timestamp_ms is not None else time.time()
         self.ended = []
@@ -216,19 +258,11 @@ class ZoneTracker:
         self.checked_timers.clear()
         self._reception_timers.clear()
         events: list[SentinelEvent] = []
-        staff = []
-        roles = {}
-        for track in tracks:
-            tid = str(track.track_id)
-            known = known_identities.get(tid, {})
-            role = known.get("category", "new")
-            if role == "new" and not known.get("person_id") and any(
-                _point_in_polygon(track.cx, track.cy, desk.polygon) for desk in self._desks
-            ):
-                role = "staff"
-            roles[tid] = role
-            if role == "staff":
-                staff.append(track)
+        absence_rule = rules.get(EMPTY_CODE, {})
+        guard = self._guard_desk and absence_rule.get("enabled", policy is None)
+        roles = {str(t.track_id): self._role(t, known_identities, guard) for t in tracks}
+        staff = [t for t in tracks if roles[str(t.track_id)] == "staff"]
+        desk_uncertain = guard and (desk_uncertain or "uncertain" in roles.values())
         distance = PROXIMITY_THRESHOLD_PX * frame_width / 1920
         for zone in self._zones.values():
             state = self._zone_states[zone.id]
@@ -242,11 +276,7 @@ class ZoneTracker:
             )
             on_duty = any(roles[str(t.track_id)] == "staff" for t in inside)
             if zone.zone_type == "reception" and self._desks:
-                on_duty |= any(
-                    _point_in_polygon(t.cx, t.cy, desk.polygon)
-                    for t in staff for desk in self._desks
-                )
-            absence_rule = rules.get(EMPTY_CODE, {})
+                on_duty |= any(self._at_desk(t) for t in staff)
             enabled = zone.staff_required and absence_rule.get("enabled", policy is None)
             if enabled:
                 self.last_timer_check = now
@@ -256,7 +286,10 @@ class ZoneTracker:
                 if state.absence.sent is not None:
                     self.ended.append((zone.id, EMPTY_CODE))
                 state.absence = Observation()
-            absence = enabled and not on_duty and not ambiguous
+            # A crop is a veto for this timer only. It cannot identify staff
+            # or suppress an independent guest at the entrance.
+            uncertain = ambiguous or (zone.zone_type == "reception" and desk_uncertain)
+            absence = enabled and not on_duty and not uncertain
             limit = absence_rule.get("params_json", {}).get("max_absence_seconds", zone.max_absence_seconds)
             emit, ended = state.absence.observe(absence, now, limit)
             if enabled and zone.zone_type == "reception":
@@ -264,7 +297,7 @@ class ZoneTracker:
                 observed = int(now - since) if absence and since is not None else 0
                 if on_duty:
                     status = "occupied"
-                elif ambiguous:
+                elif uncertain:
                     status = "uncertain"
                 elif state.absence.samples >= 3 and observed >= limit:
                     status = "confirmed"
@@ -286,7 +319,10 @@ class ZoneTracker:
 
             if zone.zone_type not in GUEST_ZONES:
                 continue
-            guests = [t for t in inside if roles[str(t.track_id)] != "staff" and not ambiguous]
+            guests = [
+                t for t in inside
+                if roles[str(t.track_id)] not in {"staff", "uncertain"} and not ambiguous
+            ]
             self._arrival(zone, state, guests, now, events)
             rule = rules.get(GUEST_CODE, {})
             if rule.get("enabled", policy is None):
