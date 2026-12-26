@@ -16,6 +16,7 @@ from sentinel.core.config import get_settings
 from sentinel.core.events import EventBus, EventType, SentinelEvent
 from sentinel.db.base import get_db
 from sentinel.db.models.tenant import AgentRegistration
+from sentinel.db.models.person import Person
 
 cfg = get_settings()
 
@@ -55,13 +56,13 @@ class FaceUpload(BaseModel):
     person_id: str
     name: str
     category: str = "new"
-    embedding: list[float]
+    embedding: list[float] = Field(min_length=cfg.QDRANT_VECTOR_SIZE, max_length=cfg.QDRANT_VECTOR_SIZE)
 
 
 # ── Event ingestion ──────────────────────────────────────────────────────────
 
 def _require_real_tenant(tenant: TenantContext) -> None:
-    if tenant.tenant_id == "__all__":
+    if not tenant.tenant_id or tenant.tenant_id == "__all__":
         raise HTTPException(400, "Agent endpoints require a real tenant API key, not superadmin")
 
 
@@ -155,10 +156,20 @@ async def agent_heartbeat(
 async def upload_faces(
     faces: list[FaceUpload],
     tenant: TenantContext = Depends(get_current_tenant),
+    db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """Upload face embeddings from edge agent to central Qdrant."""
+    """Only administrators can add vectors to profiles enrolled in their salon."""
     _require_real_tenant(tenant)
+    if tenant.role != "admin":
+        raise HTTPException(403, "Agent administrator access required")
     from sentinel.pipeline.manager import get_manager
+
+    ids = {face.person_id for face in faces}
+    profiles = {person.id: person for person in await db.scalars(
+        select(Person).where(Person.tenant_id == tenant.tenant_id, Person.id.in_(ids))
+    )}
+    if ids != profiles.keys():
+        raise HTTPException(404, "Профиль салона не найден.")
 
     manager = get_manager()
     reid = manager._reid
@@ -171,14 +182,15 @@ async def upload_faces(
         try:
             embedding = np.array(face.embedding, dtype=np.float32)
             await reid.register(
+                tenant_id=tenant.tenant_id,
                 person_id=face.person_id,
-                name=face.name,
-                category=face.category,
+                name=profiles[face.person_id].name,
+                category=profiles[face.person_id].category,
                 embedding=embedding,
             )
             synced += 1
         except Exception as exc:
-            logger.warning("Face sync error for {}: {}", face.person_id, exc)
+            logger.warning("Face sync error: {}", type(exc).__name__)
 
     return {"synced": synced, "total": len(faces)}
 
@@ -191,7 +203,8 @@ async def download_faces(
     """Download tenant's face database for local ReID."""
     _require_real_tenant(tenant)
 
-    from sentinel.db.models.person import Person
+    if tenant.role != "admin":
+        raise HTTPException(403, "Agent administrator access required")
     from sentinel.pipeline.manager import get_manager
 
     result = await db.execute(
@@ -204,20 +217,23 @@ async def download_faces(
     faces: list[dict] = []
 
     if reid and reid.ready and reid._qdrant:
-        from qdrant_client.models import Filter, FieldCondition, MatchAny
+        from qdrant_client.models import Filter, FieldCondition, MatchAny, MatchValue
         person_ids = [p.id for p in persons]
         if person_ids:
             try:
                 hits, _ = await reid._qdrant.scroll(
                     collection_name=cfg.QDRANT_COLLECTION_FACES,
                     scroll_filter=Filter(must=[
-                        FieldCondition(key="person_id", match=MatchAny(any=person_ids))
+                        FieldCondition(key="tenant_id", match=MatchValue(value=tenant.tenant_id)),
+                        FieldCondition(key="person_id", match=MatchAny(any=person_ids)),
                     ]),
                     limit=1000,
                     with_vectors=True,
                 )
                 for point in hits:
                     p = point.payload or {}
+                    if p.get("tenant_id") != tenant.tenant_id or p.get("person_id") not in person_ids:
+                        continue
                     faces.append({
                         "person_id": p.get("person_id", ""),
                         "name": p.get("name", ""),
@@ -225,7 +241,7 @@ async def download_faces(
                         "embedding": point.vector if point.vector else [],
                     })
             except Exception as exc:
-                logger.warning("Face download from Qdrant failed: {}", exc)
+                logger.warning("Face download from Qdrant failed: {}", type(exc).__name__)
 
     return {"faces": faces, "tenant_id": tenant.tenant_id, "total": len(faces)}
 

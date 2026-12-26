@@ -1,0 +1,235 @@
+.cameraBlock .lens .caption > div,
+.cameraBlock .lens .onlineTag,
+.cameraInspect > .row > strong {
+  min-width: 0;
+}
+.cameraBlock .lens .caption strong,
+.cameraBlock .lens .caption span,
+.cameraBlock .lens .onlineTag span,
+.cameraInspect > .row > strong {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cameraBlock .lens time,
+.cameraInspect > .row > span {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.cameraBlock .lens .lensInfo,
+.cameraBlock .lens .caption {
+  gap: 8px;
+}
+.cameraInspect {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.cameraInspect .evidence {
+  width: 100%;
+}
+.cameraInspect .cameraDetails {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-variant-numeric: tabular-nums;
+}
+.cameraInspect .cameraDiagnosis {
+  font-variant-numeric: tabular-nums;
+}
+.cameraInspect .snapshotWarning {
+  margin-top: 6px;
+  color: #854d0e;
+}
+.cameraInspect .deskObservation {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.deskObservation span {
+  color: #294db9;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.deskObservation p {
+  width: 100%;
+  color: var(--text-dim);
+}
+.cameraBlock .lens .onlineTag .deskTimer {
+  font-variant-numeric: tabular-nums;
+}
+.cameraBlock .lens .onlineTag .deskTimer span {
+  display: inline;
+}
+@media (max-width: 767px) {
+  .cameraBlock.cameraSummary > .cameraWall,
+  .cameraBlock.cameraDirectory > .cameraWall {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    min-width: 0;
+    overflow: visible;
+  }
+  .cameraBlock > .cameraWall > .lens {
+    min-width: 0;
+    aspect-ratio: 16 / 9;
+    border-radius: 14px;
+  }
+  .cameraBlock .lens time {
+    padding: 3px 6px;
+    border-radius: 6px;
+    font-weight: 550;
+    background: #07101e96;
+  }
+  .cameraBlock .lens .caption {
+    text-shadow: 0 1px 5px #000b;
+  }
+  .cameraBlock .lens .caption strong {
+    font-size: 16px;
+    line-height: 1.35;
+  }
+  .cameraBlock .lens .unseen {
+    gap: 3px;
+  }
+  .cameraBlock .lens .unseen[aria-busy="true"] svg {
+    display: none;
+  }
+  .cameraBlock.cameraDirectory > .sectionTitle {
+    align-items: stretch;
+    gap: 8px;
+  }
+  .cameraBlock.cameraDirectory > .sectionTitle .seg {
+    width: 100%;
+  }
+  .cameraBlock.cameraDirectory > .sectionTitle .seg button {
+    min-height: 38px;
+    padding: 6px 4px;
+  }
+  .cameraBlock.cameraDirectory > .sectionTitle .cta {
+    width: 100%;
+    min-height: 44px;
+  }
+  .cameraBlock.cameraSummary > .sectionTitle .link {
+    min-height: 40px;
+  }
+  .cameraBlock.cameraSummary > .sectionTitle {
+    margin-bottom: 3px;
+  }
+
+  /* Reserve the same row for the skeleton, offline state, and loaded preview. */
+  .cameraBlock.cameraSummary .lens:not(:first-child) {
+    display: grid;
+    grid-template-columns: clamp(58px, 20vw, 94px) minmax(0, 1fr) minmax(0, 35%);
+    align-items: center;
+    gap: 9px;
+    height: 58px;
+    aspect-ratio: auto;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 6px 10px 6px 6px;
+    color: var(--ink);
+  }
+  .cameraSummary .lens:not(:first-child, .skeleton) {
+    background: white;
+  }
+  .cameraSummary .lens:not(:first-child)::after,
+  .cameraSummary .lens:not(:first-child) .caption svg,
+  .cameraSummary .lens:not(:first-child) .unseen span {
+    display: none;
+  }
+  .cameraSummary .lens:not(:first-child) :is(.still, .unseen, .caption, .lensInfo) {
+    position: static;
+    min-width: 0;
+    grid-row: 1;
+    text-shadow: none;
+  }
+  .cameraSummary .lens:not(:first-child) :is(.still, .unseen) {
+    grid-column: 1;
+    height: 44px;
+    border-radius: 7px;
+  }
+  .cameraSummary .lens:not(:first-child) .caption {
+    grid-column: 2;
+  }
+  .cameraSummary .lens:not(:first-child) .caption strong {
+    font-size: 13px;
+  }
+  .cameraSummary .lens:not(:first-child) .caption span {
+    color: var(--text-dim);
+    margin-top: 2px;
+    font-size: 11px;
+  }
+  .cameraSummary .lens:not(:first-child) .lensInfo {
+    grid-column: 3;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 3px;
+  }
+  .cameraSummary .lens:not(:first-child) :is(.onlineTag, time) {
+    max-width: 100%;
+    background: transparent;
+    padding: 0;
+    backdrop-filter: none;
+    text-shadow: none;
+    font-size: 11px;
+    line-height: 1.45;
+  }
+  .cameraSummary .lens:not(:first-child) .onlineTag .ok {
+    background: var(--green);
+    box-shadow: none;
+  }
+  .cameraBlock.cameraSummary .lens:not(:first-child) .onlineTag .deskTimer span {
+    display: none;
+  }
+  .cameraSummary .lens:not(:first-child) time {
+    color: var(--text-dim);
+  }
+  .cameraBlock dialog:has(.cameraInspect) > .form > .row h2 {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .cameraInspect {
+    min-width: 0;
+    gap: 10px;
+  }
+  .cameraInspect > .row {
+    font-size: 13px;
+  }
+  .cameraInspect .cameraDetails {
+    flex-direction: column;
+    line-height: 18px;
+  }
+  .cameraInspect .cameraDiagnosis {
+    min-height: 152px;
+    padding: 12px;
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .cameraInspect .cameraDiagnosis p + p {
+    margin-top: 6px;
+  }
+}
+@media (min-width: 560px) and (max-width: 767px) {
+  .cameraBlock.cameraDirectory > .cameraWall {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .cameraBlock.cameraDirectory > .sectionTitle {
+    flex-wrap: nowrap;
+  }
+  .cameraBlock.cameraDirectory > .sectionTitle .cta {
+    width: auto;
+    white-space: nowrap;
+  }
+}
+@media (max-width: 359px) {
+  .cameraInspect .cameraDiagnosis {
+    min-height: 184px;
+  }
+}

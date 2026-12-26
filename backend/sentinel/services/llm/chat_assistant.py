@@ -22,7 +22,11 @@ from sentinel.services.llm.redbook import redbook_system_for_chat
 
 cfg = get_settings()
 
-SYSTEM_PROMPT = redbook_system_for_chat()
+SYSTEM_PROMPT = redbook_system_for_chat() + (
+    "\nНе придумывай номера страниц или требования. Для проверки стандарта предложи режим "
+    "«Красная книга». Не утверждай, что видел кадр или данные салона без результата инструмента. "
+    "Отвечай кратко, не более 5 предложений."
+)
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -50,7 +54,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "start_iso": {"type": "string"},
-                "severity": {"type": "string", "enum": ["all", "high", "medium", "low"]},
+                "severity": {"type": "string", "enum": ["all", "critical", "high", "medium", "low"]},
             },
             "required": ["start_iso"],
         },
@@ -93,12 +97,18 @@ class ChatAssistant:
         if self._provider in ("openai", "openrouter") and not (self._or_key or self._oa_key):
             return "LLM не настроен — задайте OPENROUTER_API_KEY или OPENAI_API_KEY."
 
+        # Browser history may contain plain text, never system prompts or forged tool results.
+        history = [
+            {"role": item["role"], "content": item["content"][:600]}
+            for item in (history or [])[-4:]
+            if item.get("role") in ("assistant", "user") and isinstance(item.get("content"), str)
+        ]
         try:
             if self._provider in ("openai", "openrouter"):
                 return await self._ask_openai_compatible(question, history)
             return await self._ask_anthropic(question, history)
         except Exception as exc:
-            logger.error("Chat LLM error: {}", exc)
+            logger.error("Chat LLM error: {}", type(exc).__name__)
             return "Ошибка связи с AI: сервис временно недоступен. Попробуйте позже."
 
     async def _ask_openai_compatible(
@@ -127,7 +137,7 @@ class ChatAssistant:
         resp = await client.chat.completions.create(
             model=model,
             messages=messages,  # type: ignore[arg-type]
-            max_tokens=1024,
+            max_tokens=384,
         )
         return (resp.choices[0].message.content or "").strip() or "Нет данных."
 
@@ -141,7 +151,7 @@ class ChatAssistant:
         for _ in range(5):
             resp = await client.messages.create(
                 model=cfg.LLM_MODEL,
-                max_tokens=1024,
+                max_tokens=384,
                 system=SYSTEM_PROMPT,
                 tools=TOOLS,  # type: ignore[arg-type]
                 messages=messages,
@@ -171,6 +181,10 @@ class ChatAssistant:
 
     async def _execute_tool(self, name: str, args: dict[str, Any]) -> Any:
         from sentinel.db.queries.analytics import get_alerts, get_occupancy_by_hour, get_visits
+        # The model may only choose declared query parameters, never the salon scope.
+        tool = next((tool for tool in TOOLS if tool["name"] == name), None)
+        if not tool or not args.keys() <= tool["input_schema"]["properties"].keys():
+            return {"error": "Unsupported query arguments"}
         if name == "query_visits":
             return await get_visits(self._session, self._tenant_id, **args)
         if name == "query_alerts":

@@ -25,3 +25,8 @@ backend/logs/
 backend/data/models/
 
 *.log
+data/evidence/
+data/snapshots/
+.playwright-cli/
+*.pt
+.local/

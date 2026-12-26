@@ -5,6 +5,7 @@ import { Toaster } from "react-hot-toast";
 export function ToastProvider() {
   return (
     <Toaster
+      containerStyle={{ bottom: "var(--toast-bottom, 16px)" }}
       position="bottom-right"
       toastOptions={{
         style: {

@@ -18,6 +18,7 @@ import asyncio
 import time
 from typing import Any
 
+import cv2
 import numpy as np
 from loguru import logger
 
@@ -29,7 +30,7 @@ from sentinel.pipeline.stream_target import redact_text
 from sentinel.services.ai.detection import DetectionResult, DetectionService
 from sentinel.services.ai.face_reid import FaceReIDService, Identity
 from sentinel.services.ai.tracking import TrackingService
-from sentinel.services.ai.zone_tracker import ZoneTracker
+from sentinel.services.ai.zone_tracker import EMPTY_CODE, ZoneTracker
 from sentinel.services.analytics.heatmap import HeatmapService
 
 cfg = get_settings()
@@ -47,8 +48,8 @@ class CameraProcessor:
         self,
         reader: CameraReader,
         detection_svc: DetectionService,
-        tracking_svc: TrackingService,
-        reid_svc: FaceReIDService,
+        tracking_svc: TrackingService | None,
+        reid_svc: FaceReIDService | None,
         heatmap_svc: HeatmapService,
         bus: EventBus,
         zone_tracker: ZoneTracker | None = None,
@@ -68,6 +69,9 @@ class CameraProcessor:
         self._frame_count = 0
         self._t_start = time.monotonic()
         self._announced_online = False
+        self._policy: dict | None = None
+        self._refresh_after = 0.0
+        self._last_snapshot_id: int | None = None
 
     async def _announce_first_frame(self) -> None:
         if self._announced_online:
@@ -91,19 +95,123 @@ class CameraProcessor:
     async def run(self) -> None:
         log_camera_event("START", self.camera_id)
         async for frame in self.reader.stream():
-            try:
+            await self.process_frame(frame)
+
+    async def process_frame(self, frame: CameraFrame) -> None:
+        try:
+            if not self.reader.config.snapshots:
                 await self._announce_first_frame()
-                await self._process_frame(frame)
-            except Exception as exc:
-                safe = redact_text(str(exc))[:300]
-                logger.error("❌ [CAM {}] frame error: {}", self.camera_id, safe)
-                await self.bus.publish(SentinelEvent(
-                    type=EventType.PIPELINE_ERROR,
-                    camera_id=self.camera_id,
-                    location_id=self.location_id,
-                    tenant_id=self.tenant_id,
-                    payload={"error": safe},
-                ))
+            await self._process_frame(frame)
+            self.reader.state.last_analysis_ms = frame.timestamp_ms
+            self.reader.state.analysis_status = "ready" if self.reid and self.reid.ready else "zones_only"
+        except Exception as exc:
+            self.reader.state.analysis_status = "error"
+            if self.zone_tracker:
+                self.zone_tracker.reset()
+            safe = redact_text(str(exc))[:300]
+            logger.error("Camera {}: frame error {}", self.camera_id, safe)
+            await self.bus.publish(SentinelEvent(
+                type=EventType.PIPELINE_ERROR,
+                camera_id=self.camera_id,
+                location_id=self.location_id,
+                tenant_id=self.tenant_id,
+                payload={"error": type(exc).__name__},
+            ))
+
+    async def _observe_zones(self, frame: CameraFrame, tracks: list, known: dict) -> None:
+        from sentinel.services.analytics.incidents import end_detection, guest_arrival, handle_detection
+        from sentinel.services.analytics.rules import load_policy
+
+        tracker = self.zone_tracker
+        if not tracker or not tracker.active:
+            return
+        if time.monotonic() >= self._refresh_after:
+            self._policy = await load_policy(self.tenant_id, self.camera_id)
+            self._refresh_after = time.monotonic() + 4
+        desk_uncertain = False
+        counter_present = False
+        if self.reader.config.snapshots:
+            if self.reader.state.status != "online":
+                tracker.pause()
+                return
+            polygons = tracker.desk_check_polygons(tracks, known, self._policy)
+            if polygons:
+                if tracker.calibrated_counter:
+                    desk_uncertain, counter_present = await self.detection.counter_check(frame.image, polygons)
+                else:
+                    desk_uncertain = await self.detection.desk_person_possible(frame.image, polygons)
+                if self.reader.state.status != "online":
+                    tracker.pause()
+                    return
+        skipped = self.reader.config.snapshots and self._last_snapshot_id is not None and (
+            frame.frame_id != self._last_snapshot_id + 1
+        )
+        events = tracker.update(
+            tracks, known, policy=self._policy, timestamp_ms=frame.timestamp_ms,
+            frame_width=frame.image.shape[1], snapshot_gap=frame.snapshot_gap or skipped,
+            desk_uncertain=desk_uncertain, counter_present=counter_present,
+        )
+        if self.reader.config.snapshots:
+            self._last_snapshot_id = frame.frame_id
+            if tracker.calibrated_counter and (result := tracker.desk_check_result(frame.timestamp_ms)):
+                from sentinel.services.analytics.desk_metrics import record_check
+
+                state, gap = result
+                await record_check(
+                    self.tenant_id, self.camera_id, frame.timestamp_ms, state, gap,
+                    desk_uncertain and state == "uncertain",
+                )
+        for zone_id, code in tracker.ended:
+            final = tracker.take_final_desk_timing(zone_id) if code == EMPTY_CODE else None
+            await end_detection(self.tenant_id, self.camera_id, zone_id, code, final=final)
+        jpeg = frame.jpeg
+        if jpeg is None and (tracker.arrivals or any(
+            event.type in {EventType.CLIENT_UNATTENDED, EventType.STAFF_ABSENT} for event in events
+        )):
+            ok, encoded = await asyncio.to_thread(cv2.imencode, ".jpg", frame.image)
+            if ok:
+                jpeg = encoded.tobytes()
+        for event in events:
+            if event.type in {EventType.CLIENT_UNATTENDED, EventType.STAFF_ABSENT}:
+                await handle_detection(event, jpeg)
+            else:
+                await self.bus.publish(event)
+        if jpeg:
+            for arrival in tracker.arrivals:
+                await guest_arrival(arrival, jpeg)
+
+    async def _snapshot_detections(
+        self, frame: CameraFrame, detections: list[DetectionResult],
+    ) -> None:
+        """YOLO boxes are observations, never new visits on every JPEG."""
+        known = {}
+        for index, detection in enumerate(detections):
+            detection.track_id = f"{frame.frame_id}/{index}"
+            if self.reid and self.reid.ready:
+                crop = _crop_face(frame.image, detection.bbox)
+                if crop is not None:
+                    try:
+                        identity = await self.reid.identify(crop, tenant_id=self.tenant_id)
+                    except Exception as exc:
+                        logger.debug("ReID unavailable ({})", type(exc).__name__)
+                        continue
+                    if identity:
+                        known[detection.track_id] = {
+                            "person_id": identity.person_id, "category": identity.category,
+                        }
+        await self._observe_zones(frame, detections, known)
+        height, width = frame.image.shape[:2]
+        await self.heatmap.update(
+            self.camera_id, [(t.cx * 1920 / width, t.cy * 1080 / height) for t in detections],
+        )
+        await self.bus.publish(SentinelEvent(
+            type=EventType.OCCUPANCY_UPDATE,
+            camera_id=self.camera_id,
+            location_id=self.location_id,
+            tenant_id=self.tenant_id,
+            timestamp_ms=frame.timestamp_ms,
+            payload={"count": len(detections)},
+        ))
 
     async def _process_frame(self, frame: CameraFrame) -> None:
         self._frame_count += 1
@@ -116,7 +224,12 @@ class CameraProcessor:
         # 1 — YOLO detection
         detections = await self.detection.detect(frame.image)
 
+        if self.reader.config.snapshots:
+            await self._snapshot_detections(frame, detections)
+            return
+
         # 2 — ByteTrack
+        assert self.tracking is not None
         tracks = await self.tracking.update(detections, frame.image)
 
         # 3 — Per-track ReID
@@ -134,9 +247,7 @@ class CameraProcessor:
                 }
                 for tid, s in self._active_tracks.items()
             }
-            zone_events = self.zone_tracker.update(tracks, known)
-            for ze in zone_events:
-                await self.bus.publish(ze)
+            await self._observe_zones(frame, tracks, known)
 
         # 4 — Heatmap (fire-and-forget)
         asyncio.create_task(
@@ -198,8 +309,8 @@ class CameraProcessor:
         # Try ReID on new track and every REID_INTERVAL_FRAMES
         if is_new or state["reid_frame"] % REID_INTERVAL_FRAMES == 0:
             face_crop = _crop_face(frame.image, track.bbox)
-            if face_crop is not None and self.reid.ready:
-                identity: Identity | None = await self.reid.identify(face_crop)
+            if face_crop is not None and self.reid and self.reid.ready:
+                identity: Identity | None = await self.reid.identify(face_crop, tenant_id=self.tenant_id)
                 if identity and identity.person_id != state.get("person_id"):
                     state["person_id"] = identity.person_id
                     state["category"] = identity.category

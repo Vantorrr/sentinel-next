@@ -1,0 +1,88 @@
+/* The assistant is portalled outside .workspace. Size it to the unobstructed screen. */
+.chatDrawer {
+  container: assistant / size;
+  padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
+  overflow: hidden;
+}
+.chatDrawer.chatKeyboardOpen {
+  padding-bottom: 0;
+}
+.chatDrawer textarea {
+  max-height: min(128px, 26cqh);
+  overscroll-behavior: contain;
+}
+.chatDrawer .square {
+  flex-shrink: 0;
+  width: 44px;
+  min-height: 44px;
+}
+.chatDrawer [role="log"] {
+  overflow-x: hidden;
+  overflow-wrap: anywhere;
+}
+@container assistant (max-height: 470px) {
+  .chatDrawer header {
+    padding: 5px 12px;
+  }
+  .chatModes {
+    margin-top: 4px;
+  }
+  .chatDrawer form {
+    padding: 6px 10px;
+  }
+  .chatDrawer [role="log"] {
+    padding-block: 10px;
+  }
+  .chatDrawer .chatHint {
+    display: none;
+  }
+}
+/* Keep mode switching and closing available even with a landscape keyboard. */
+@container assistant (max-height: 300px) {
+  .chatDrawer header:has(.chatModes) {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .chatDrawer header:has(.chatModes) .row {
+    order: 2;
+  }
+  .chatDrawer header:has(.chatModes) .chatHeading {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
+  }
+  .chatModes {
+    margin: 0;
+    flex: 1;
+    min-width: 0;
+  }
+  .chatDrawer form {
+    padding-block: 3px;
+  }
+  .chatDrawer textarea {
+    max-height: 40px;
+  }
+}
+@container assistant (max-height: 300px) and (max-width: 370px) {
+  .chatModes svg {
+    display: none;
+  }
+}
+
+.telegramSheet {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.telegramSheet .telegramRole {
+  flex-wrap: wrap;
+  row-gap: 4px;
+  overflow-wrap: normal;
+}
+@media (pointer: coarse), (max-width: 680px) {
+  .telegramSheet :is(.cta, .outlineBtn, .link) {
+    min-height: 44px;
+  }
+}

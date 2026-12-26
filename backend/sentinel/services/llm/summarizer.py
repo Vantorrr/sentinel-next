@@ -20,6 +20,7 @@ from loguru import logger
 
 from sentinel.core.config import get_settings
 from sentinel.core.events import EventBus, EventType, SentinelEvent
+from sentinel.services.llm import book
 from sentinel.services.llm.redbook import REDBOOK_SUMMARY_PROMPT
 
 cfg = get_settings()
@@ -62,7 +63,7 @@ class SceneSummarizer:
                 elif base:
                     kwargs["base_url"] = base
                 self._openai_client = AsyncOpenAI(**kwargs)
-                logger.info("🧠 LLM: OpenAI-compatible configured (base={})", kwargs.get("base_url", "default"))
+                logger.info("LLM: OpenAI-compatible provider configured")
             except ImportError:
                 logger.warning("openai package not installed")
 
@@ -102,7 +103,7 @@ class SceneSummarizer:
             EventType.PIPELINE_ERROR,
             EventType.LLM_SUMMARY,
         }
-        if event.type in skip:
+        if event.type in skip or not event.tenant_id or event.tenant_id == "__all__":
             return
 
         # Flatten payload for readability
@@ -112,10 +113,6 @@ class SceneSummarizer:
         }
         if event.track_id:
             entry["track"] = event.track_id
-        if event.person_id:
-            entry["person_id"] = event.person_id
-        if event.payload.get("name"):
-            entry["name"] = event.payload["name"]
         if event.payload.get("category"):
             entry["category"] = event.payload["category"]
         if event.payload.get("dwell_seconds"):
@@ -133,9 +130,11 @@ class SceneSummarizer:
         self._buffer[(event.tenant_id, event.location_id)].append(entry)
 
     async def _summarize(self, tenant_id: str, location_id: str, events: list[dict[str, Any]]) -> None:
-        if not events:
+        if not events or not tenant_id or tenant_id == "__all__":
             return
-        if not (self._anthropic_client or self._openai_client):
+        # For salons with a private handbook, routine telemetry never needs paid inference.
+        if (not (self._anthropic_client or self._openai_client)
+                or (await asyncio.to_thread(book.status, tenant_id))["available"]):
             await self._rule_based_summary(tenant_id, location_id, events)
             return
 
@@ -143,8 +142,6 @@ class SceneSummarizer:
         lines = []
         for e in events:
             line = f"[{e['ts']}] {e['type']}"
-            if e.get("name"):
-                line += f" — {e['name']}"
             if e.get("category"):
                 line += f" ({e['category']})"
             if e.get("zone"):
@@ -153,7 +150,6 @@ class SceneSummarizer:
                 line += f" | {e['desc']}"
             lines.append(line)
         user_msg = (
-            f"Локация: {location_id}\n"
             f"Период: последние {self._interval} секунд\n"
             f"Событий: {len(events)}\n\n"
             + "\n".join(lines)
@@ -168,7 +164,7 @@ class SceneSummarizer:
             logger.warning("LLM returned invalid JSON, using rule-based fallback")
             await self._rule_based_summary(tenant_id, location_id, events)
         except Exception as exc:
-            logger.error("❌ Summarizer LLM error for {}: {} — using rule-based fallback", location_id, exc)
+            logger.warning("Summarizer using local fallback: {}", type(exc).__name__)
             await self._rule_based_summary(tenant_id, location_id, events)
 
     async def _call_llm(self, user_msg: str) -> str:
@@ -203,7 +199,6 @@ class SceneSummarizer:
     ) -> None:
         """Fallback summary without LLM — pure logic."""
         entries_count = len(events)
-        names = list({e["name"] for e in events if e.get("name")})
         vips = [e for e in events if e.get("category") == "vip"]
         alert_types = {"alert", "violation", "absent", "unattended"}
         alerts = [e for e in events if any(k in e.get("type", "").lower() for k in alert_types)]
@@ -218,16 +213,14 @@ class SceneSummarizer:
         if unattended:
             desc = unattended[0].get("desc", "Красная книга гл.3: Гость без встречи")
             parts.append(f"⚠ {desc}.")
-        if names:
-            parts.append(f"{', '.join(names[:3])} {'на месте' if len(names) == 1 else 'замечены'}.")
         if new_clients:
             parts.append(f"Новых Гостей: {new_clients}.")
         if vips:
             parts.append("VIP-Гость зафиксирован.")
         if alerts and not staff_absent and not unattended:
-            parts.append(f"⚠ Нарушения стандартов Красной книги: {len(alerts)}.")
+            parts.append(f"Сигналов для разбора — {len(alerts)}.")
         if not parts:
-            parts.append(f"По Красной книге спокойно. Событий: {entries_count}.")
+            parts.append(f"Событий в интервале — {entries_count}. Сервисных замечаний в нём нет.")
 
         narrative = " ".join(parts)
         mood = "напряжённое" if (alerts or staff_absent or unattended) else ("позитивное" if vips else "нейтральное")
@@ -257,9 +250,4 @@ class SceneSummarizer:
                 "event_count": event_count,
             },
         ))
-        logger.opt(colors=True).info(
-            "🧠 [<magenta>LLM</magenta>] {} | mood={} | {}",
-            location_id,
-            parsed.get("mood"),
-            parsed.get("narrative", "")[:100],
-        )
+        logger.debug("Salon summary published ({} events)", event_count)

@@ -23,7 +23,14 @@ RUN pip install --upgrade pip hatchling \
 
 # Pre-download YOLO nano weights
 RUN mkdir -p /app/data/models /app/data/snapshots /app/logs \
-    && python -c "from ultralytics import YOLO; YOLO('yolo11n.pt')" 2>/dev/null || true
+    && python -c "from ultralytics import YOLO; YOLO('yolo11n.pt')" && mv yolo11n.pt /app/data/models/
+
+# Same pinned, local counter model as the repository-root image. The data
+# volume may hide /app/data/models after deployment.
+RUN mkdir -p /opt/sentinel && curl -fsSL --retry 3 --max-time 120 \
+    https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo11s.pt \
+    -o /opt/sentinel/yolo11s.pt && \
+    echo "85a76fe86dd8afe384648546b56a7a78580c7cb7b404fc595f97969322d502d5  /opt/sentinel/yolo11s.pt" | sha256sum -c -
 
 EXPOSE 8000
 

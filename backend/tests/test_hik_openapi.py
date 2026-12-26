@@ -327,6 +327,48 @@ async def test_repeated_device_page_does_not_loop():
 
 
 @pytest.mark.asyncio
+async def test_timeout_inventory_single_flight_and_expiry():
+    clock = Clock(1_700_000_000)
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        if request.url.path.endswith("/token/get"):
+            return _json(_token_body(area=""))
+        assert request.url.path.endswith("/areas/cameras/get")
+        calls += 1
+        await asyncio.sleep(0)
+        if calls == 2:
+            return _json({"errorCode": "OPEN000555"})
+        return _json({"errorCode": "0", "data": {"camera": [
+            {"deviceSerial": "NVR", "channelNo": 5, "onlineStatus": "0"},
+            {"deviceSerial": "NVR", "channelNo": 6, "online": False},
+            {"deviceSerial": "NVR", "channelNo": 7, "online": "1"},
+            {"deviceSerial": "NVR", "channelNo": 8, "status": "offline"},
+            {"deviceSerial": "NVR", "channelNo": 9, "status": "unknown"},
+            {"deviceSerial": "NVR", "channelNo": 10},
+        ]}})
+
+    client, http = _client(handler, clock=clock)
+    try:
+        lookup = client.channel_online_after_timeout
+        statuses = await asyncio.gather(*(lookup("NVR", ch) for ch in range(5, 12)))
+        assert statuses == [False, False, True, False, None, None, None]
+        assert await lookup("OTHER", 5) is None
+        clock.now += 60
+        assert await lookup("NVR", 5) is False
+        assert calls == 1
+        clock.now += 61
+        assert await asyncio.gather(lookup("NVR", 5), lookup("NVR", 7)) == [None, None]
+        assert calls == 2
+        clock.now += 121
+        assert await lookup("NVR", 7) is True
+        assert calls == 3
+    finally:
+        await http.aclose()
+
+
+@pytest.mark.asyncio
 async def test_cameras_parse_nested_and_flat_pages():
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/token/get"):
@@ -675,7 +717,7 @@ def test_singleton_bind():
 
 @pytest.mark.asyncio
 async def test_routes_prefer_openapi_and_map_snapshot_errors(monkeypatch: pytest.MonkeyPatch):
-    tenant = TenantContext(tenant_id="salon", role="admin")
+    tenant = TenantContext(tenant_id="__all__", role="superadmin")
 
     class OpenApi:
         async def list_devices(self) -> list[HikOpenDevice]:
@@ -703,7 +745,7 @@ async def test_routes_prefer_openapi_and_map_snapshot_errors(monkeypatch: pytest
                 raise HikOpenApiError("OPEN000002", "HIK_APP_SECRET was rejected.")
             return JPEG
 
-    monkeypatch.setattr(hik_routes, "get_or_create_hik_openapi_client", lambda: OpenApi())
+    monkeypatch.setattr(hik_routes, "get_or_create_hik_openapi_client", lambda team: OpenApi())
 
     devices = await hik_routes.list_hikconnect_devices(tenant)
     assert devices["source"] == "openapi"
@@ -746,8 +788,8 @@ async def test_routes_prefer_openapi_and_map_snapshot_errors(monkeypatch: pytest
 
 @pytest.mark.asyncio
 async def test_routes_fall_back_to_app_client_without_openapi_keys(monkeypatch: pytest.MonkeyPatch):
-    tenant = TenantContext(tenant_id="salon", role="admin")
-    monkeypatch.setattr(hik_routes, "get_or_create_hik_openapi_client", lambda: None)
+    tenant = TenantContext(tenant_id="__all__", role="superadmin")
+    monkeypatch.setattr(hik_routes, "get_or_create_hik_openapi_client", lambda team: None)
 
     class AppCamera:
         device_serial = "SER"
@@ -804,3 +846,30 @@ async def test_aclose_clears_singleton():
     assert get_hik_openapi_client() is None
     # Injected client is not closed by the singleton helper.
     await http.aclose()
+
+
+@pytest.mark.parametrize("failure", ["network", "503"])
+async def test_storage_retry_reuses_ticket_without_a_second_capture(failure):
+    captures = downloads = 0
+
+    def handler(request):
+        nonlocal captures, downloads
+        if request.url.path.endswith("/token/get"):
+            return _json(_token_body(area=""))
+        if request.url.path.endswith("/capturePic"):
+            captures += 1
+            return _json({"errorCode": "0", "data": {"captureUrl": "https://cdn.example/a?ticket=redacted"}})
+        assert not request.headers.get("Token")
+        downloads += 1
+        if downloads == 1:
+            if failure == "network":
+                raise httpx.ReadTimeout("Temporary storage problem")
+            return httpx.Response(503)
+        return httpx.Response(200, content=JPEG)
+
+    client, http = _client(handler)
+    try:
+        assert await client.capture_snapshot("SER", 1) == JPEG
+        assert (captures, downloads) == (1, 2)
+    finally:
+        await http.aclose()

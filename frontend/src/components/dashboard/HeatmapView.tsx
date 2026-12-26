@@ -6,11 +6,8 @@ import { useSentinelStore } from "@/lib/store";
 export function HeatmapView() {
   const cameras = useSentinelStore((s) => s.cameras);
   const heatmaps = useSentinelStore((s) => s.heatmaps);
-  const [selected, setSelected] = useState<string>("");
-
-  useEffect(() => {
-    if (cameras.length > 0 && !selected) setSelected(cameras[0].id);
-  }, [cameras, selected]);
+  const [choice, setSelected] = useState("");
+  const selected = cameras.some((camera) => camera.id === choice) ? choice : cameras[0]?.id ?? "";
 
   const heatmap = heatmaps[selected];
 

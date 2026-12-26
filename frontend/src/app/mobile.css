@@ -1,0 +1,438 @@
+/* The desktop console has a rail. Phones keep a stationary title and tab bar. */
+:root {
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+}
+.primaryLinks {
+  display: contents;
+}
+.mobileTabs,
+.mobileAsk,
+.mobileDate,
+.screenTitle small,
+.iosInstall {
+  display: none;
+}
+.installApp,
+.iosInstall summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  color: #43516c;
+  font-weight: 550;
+  padding-inline: 14px;
+}
+.iosInstall summary::-webkit-details-marker {
+  display: none;
+}
+.iosInstall p {
+  margin: 0 14px 12px;
+  color: var(--text-dim);
+  line-height: 1.5;
+}
+@supports (-webkit-touch-callout: none) {
+  @media (display-mode: browser) {
+    .iosInstall {
+      display: block;
+    }
+  }
+}
+
+@media (max-width: 1080px), (pointer: coarse) {
+  html {
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+  /* The keyboard must not trigger Safari's automatic page zoom. */
+  body
+    :is(.desk, .signin, dialog, [role="dialog"])
+    :is(input, select, textarea):not([type="checkbox"], [type="radio"], [type="range"], [type="color"]) {
+    font-size: 16px;
+  }
+  :is(button, summary, a, label) {
+    touch-action: manipulation;
+  }
+}
+@media (max-width: 1080px) {
+  .side:not(.shown) {
+    visibility: hidden;
+  }
+  .side.shown {
+    overscroll-behavior: contain;
+    padding-top: calc(12px + var(--safe-top));
+    padding-left: calc(16px + var(--safe-left));
+    padding-bottom: calc(16px + var(--safe-bottom));
+    height: 100dvh;
+  }
+  .signin {
+    height: auto;
+    min-height: 100dvh;
+    padding: calc(16px + var(--safe-top)) calc(16px + var(--safe-right)) calc(16px + var(--safe-bottom))
+      calc(16px + var(--safe-left));
+  }
+  .signin section {
+    min-height: calc(100dvh - var(--safe-top) - var(--safe-bottom) - 32px);
+    padding-block: 84px 30px;
+  }
+  .signin .form {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .signin .seg button {
+    padding: 9px 5px;
+    min-height: 42px;
+  }
+  .signin .brand {
+    top: 10px;
+  }
+  dialog {
+    max-height: calc(100dvh - var(--safe-top) - var(--safe-bottom) - 24px);
+    top: var(--safe-top);
+    bottom: var(--safe-bottom);
+    max-width: calc(100% - var(--safe-left) - var(--safe-right) - 24px);
+    overscroll-behavior: contain;
+    overflow: auto;
+    scroll-padding-block: 12px;
+  }
+}
+
+@media (min-width: 768px) and (max-width: 1080px) {
+  .page {
+    padding: calc(24px + var(--safe-top)) calc(22px + var(--safe-right)) calc(36px + var(--safe-bottom))
+      calc(22px + var(--safe-left));
+  }
+}
+
+/* Safari can otherwise pan the document separately from its inner scroller.
+   Limit this to the signed-in app. Zoom and scrolling on the login page are native. */
+@media (max-width: 767px), (max-width: 960px) and (max-height: 480px) and (pointer: coarse) {
+  :root {
+    --edge: clamp(12px, 3.8vw, 20px);
+    --tab-height: 62px;
+    --toast-bottom: calc(var(--tab-height) + var(--safe-bottom) + 10px);
+  }
+  html:has(.desk),
+  body:has(.desk) {
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+    background: white;
+  }
+  .desk {
+    position: fixed;
+    inset: 0;
+    height: 100%;
+    height: 100dvh;
+    display: grid;
+    grid-template-rows: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr);
+    overflow: hidden;
+    background: var(--bg);
+    -webkit-tap-highlight-color: transparent;
+  }
+  .workspace,
+  .page {
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    overflow: clip;
+  }
+  .page {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .pageScroll {
+    min-height: 0;
+    min-width: 0;
+    overflow: hidden auto;
+    overscroll-behavior: none;
+    scroll-padding-block: 12px;
+    padding: 12px calc(var(--safe-right) + var(--edge)) 24px calc(var(--safe-left) + var(--edge));
+  }
+  .desk:has(.side.shown, dialog[open]) .pageScroll,
+  body:has([role="dialog"][data-state="open"]) .pageScroll {
+    overflow-y: hidden;
+  }
+  .bodyStack {
+    gap: 12px;
+  }
+  .bodyStack > * {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .head,
+  .mobileTabs {
+    padding-inline: calc(var(--safe-left) + var(--edge)) calc(var(--safe-right) + var(--edge));
+    background: white;
+    margin: 0;
+  }
+  .head {
+    border-bottom: 1px solid var(--line);
+    padding-block: calc(8px + var(--safe-top)) 8px;
+    gap: 6px;
+    min-height: calc(64px + var(--safe-top));
+  }
+  .head .hamb,
+  .head .connection {
+    display: none;
+  }
+  .screenTitle {
+    flex: 1;
+    min-width: 0;
+  }
+  .screenTitle h1,
+  .screenTitle small {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    display: block;
+  }
+  .screenTitle h1 {
+    font-size: 21px;
+    line-height: 26px;
+  }
+  .screenTitle small {
+    color: #576782;
+    font-size: 12px;
+    line-height: 17px;
+    font-weight: 520;
+  }
+  .headActions {
+    gap: 2px;
+    margin-right: -4px;
+  }
+  .head :is(.datepick, .notify, .mobileAsk),
+  .side .hamb {
+    display: inline-flex;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    align-items: center;
+    justify-content: center;
+    background: transparent;
+    border-radius: 12px;
+    color: #36455e;
+    border: 0;
+    box-shadow: none;
+    gap: 6px;
+  }
+  .head .notify i {
+    top: 8px;
+    right: 9px;
+  }
+  .head .datepick {
+    width: auto;
+    min-width: 44px;
+    padding-inline: 7px;
+    overflow: hidden;
+    font-size: 13px;
+    font-weight: 600;
+    color: #2c52cb;
+  }
+  .head .datepick span,
+  .head .datepick svg:last-of-type {
+    display: none;
+  }
+  .head .datepick:focus-within {
+    outline: 2px solid var(--accent);
+  }
+  .head .mobileDate {
+    display: inline;
+  }
+  .head .mobileAsk {
+    color: var(--accent);
+    background: #edf2ff;
+  }
+  .headActions > :active,
+  .side .hamb:active {
+    background: #e7edfc;
+  }
+  .mobileTabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1.25fr 1fr 1fr;
+    align-items: stretch;
+    padding: 0 calc(var(--safe-right) + 4px) var(--safe-bottom) calc(var(--safe-left) + 4px);
+    border-top: 1px solid #dfe4ee;
+    box-shadow: 0 -3px 14px #1f3a6506;
+  }
+  .mobileTabs button {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-width: 0;
+    gap: 2px;
+    height: var(--tab-height);
+    color: #58667e;
+    font-weight: 560;
+    font-size: clamp(10px, 2.85vw, 12px);
+    line-height: 1.3;
+    letter-spacing: -0.02em;
+    outline-offset: -3px;
+  }
+  .mobileTabs button span {
+    display: grid;
+    position: relative;
+    place-items: center;
+    width: 46px;
+    height: 29px;
+    border-radius: 12px;
+  }
+  .mobileTabs button[aria-current] {
+    color: #244edc;
+    font-weight: 700;
+  }
+  .mobileTabs button[aria-current] span,
+  .mobileTabs button:active span {
+    background: #eaf0ff;
+  }
+  .mobileTabs button[aria-current] svg {
+    stroke-width: 2.15;
+  }
+  .mobileTabs b {
+    position: absolute;
+    top: -3px;
+    left: 29px;
+    background: #da384d;
+    border-radius: 10px;
+    color: white;
+    border: 1.5px solid white;
+    min-width: 17px;
+    line-height: 14px;
+    padding-inline: 3px;
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
+  }
+  .side.shown {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    padding-right: calc(16px + var(--safe-right));
+    border: 0;
+  }
+  .side {
+    transform: none;
+    transition: none;
+  }
+  .side > * {
+    flex-shrink: 0;
+  }
+  .side .brand {
+    font-size: 23px;
+    padding-left: 4px;
+  }
+  .side .location {
+    margin: 14px 0;
+    background: #f7f9fd;
+  }
+  .side .lower {
+    padding-top: 18px;
+  }
+  .side .primaryLinks,
+  .desk .veil {
+    display: none;
+  }
+  .side .sidenav {
+    gap: 3px;
+  }
+  .side .sidenav button {
+    height: 47px;
+    font-size: 15px;
+  }
+  .side .sidenav hr {
+    margin-block: 7px;
+  }
+  .side .picker {
+    position: fixed;
+    inset: calc(var(--safe-top) + 76px) calc(var(--safe-right) + 14px) auto calc(var(--safe-left) + 14px);
+    max-height: calc(100dvh - var(--safe-top) - var(--safe-bottom) - 108px);
+    overscroll-behavior: contain;
+  }
+  .side .picker button {
+    min-height: 46px;
+    font-size: 15px;
+  }
+  .side .picker label {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+  }
+  .side .picker input {
+    min-width: 0;
+    width: 100%;
+  }
+  .side .dismiss {
+    background: #18223740;
+  }
+  .sheet .cta,
+  .sheet .outlineBtn,
+  .square,
+  dialog .cta,
+  dialog .outlineBtn {
+    min-height: 44px;
+  }
+  .square {
+    min-width: 44px;
+  }
+  dialog:has(> .form > .dialogBar) {
+    scroll-padding-top: 78px;
+  }
+  dialog > .form:has(> .dialogBar) {
+    padding: 0 16px 16px;
+  }
+  .dialogBar {
+    position: sticky;
+    top: 0;
+    z-index: 3;
+    margin: 0 -16px -6px;
+    padding: 8px 12px 8px 16px;
+    background: white;
+    border-bottom: 1px solid var(--line);
+  }
+  .dialogBar h2 {
+    min-width: 0;
+    font-size: 17px;
+    overflow-wrap: anywhere;
+  }
+  .signin section {
+    padding-inline: 0;
+  }
+}
+@media (max-width: 365px) {
+  .head .mobileDate {
+    display: none;
+  }
+  .screenTitle h1 {
+    font-size: 19px;
+  }
+}
+@media (max-height: 480px) and (max-width: 767px), (max-width: 960px) and (max-height: 480px) and (pointer: coarse) {
+  :root {
+    --tab-height: 48px;
+  }
+  .head {
+    padding-block: var(--safe-top) 0;
+    min-height: calc(46px + var(--safe-top));
+  }
+  .screenTitle small {
+    display: none;
+  }
+  .mobileTabs button {
+    flex-direction: row;
+    gap: 4px;
+  }
+  .mobileTabs button span {
+    width: 30px;
+  }
+  .mobileTabs b {
+    left: 17px;
+  }
+}

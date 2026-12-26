@@ -1,197 +1,205 @@
 "use client";
 
-import { useState, useEffect, type ReactNode, type FormEvent } from "react";
-import { authApi } from "@/lib/api";
-import { ShieldAlert, AlertCircle, Loader2, KeyRound, Mail } from "lucide-react";
+import { useEffect, useState, type ReactNode, type FormEvent } from "react";
+import { authApi, req, type UserInfo } from "@/lib/api";
+import { ArrowRight, KeyRound, Mail, Send, CheckCircle2 } from "lucide-react";
+import { SalonMark } from "./SalonMark";
 
-interface Props {
-  children: ReactNode;
+export function Brand() {
+  return (
+    <div className="brand">
+      <svg viewBox="0 0 42 42" width="38" height="38" aria-hidden="true">
+        <g fill="#365fee">
+          {Array.from({ length: 6 }, (_, i) => (
+            <path d="M19 2Q21 1 23 2L36 9.5 31.7 17 10.1 17Z" transform={`rotate(${i * 60} 21 21)`} key={i} />
+          ))}
+        </g>
+        <circle cx="21" cy="21" r="8" fill="#fff" />
+        <circle cx="21" cy="21" r="5.1" fill="#365fee" />
+      </svg>
+      Sentinel
+    </div>
+  );
 }
 
-type LoginMode = "email" | "apikey";
-
-export default function LoginGate({ children }: Props) {
-  const [authed, setAuthed] = useState<boolean | null>(null);
-  const [mode, setMode] = useState<LoginMode>("email");
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [apiKey, setApiKey] = useState("");
+export default function LoginGate({ children }: { children: ReactNode }) {
+  const [mode, setMode] = useState<"user" | "login" | null>(null);
+  const [key, setKey] = useState(true);
   const [error, setError] = useState("");
-  const [loading, setLoading] = useState(false);
-
+  const [busy, setBusy] = useState(false);
+  const [welcome, showWelcome] = useState<UserInfo>();
   useEffect(() => {
-    setAuthed(authApi.isAuthenticated());
-    const handler = () => setAuthed(false);
-    window.addEventListener("sentinel:auth-required", handler);
-    return () => window.removeEventListener("sentinel:auth-required", handler);
+    const login = () => {
+      authApi.logout();
+      location.reload();
+    };
+    const init = () => {
+      const explicitKey = new URLSearchParams(location.search).has("key");
+      setMode(!explicitKey && authApi.isAuthenticated() ? "user" : "login");
+    };
+    queueMicrotask(init);
+    window.addEventListener("sentinel:auth-required", login);
+    const swapped = (event: StorageEvent) => {
+      if (event.key === "sentinel_token" && event.oldValue !== event.newValue) location.reload();
+    };
+    window.addEventListener("storage", swapped);
+    return () => {
+      window.removeEventListener("sentinel:auth-required", login);
+      window.removeEventListener("storage", swapped);
+    };
   }, []);
-
-  if (authed === null) {
+  if (!mode)
     return (
-      <div className="fixed inset-0 z-[9999] flex items-center justify-center" style={{ background: "var(--bg)" }}>
-        <div className="atmosphere" />
-        <div className="flex flex-col items-center gap-4 panel-enter">
-          <div
-            className="w-14 h-14 rounded-2xl flex items-center justify-center glow-cyan"
-            style={{ background: "linear-gradient(135deg, #22d3ee, #2dd4bf)", animation: "float 2.4s ease-in-out infinite" }}
-          >
-            <ShieldAlert size={28} color="#061018" strokeWidth={2} />
-          </div>
-          <div className="w-36 h-1.5 rounded-full skeleton" />
-        </div>
+      <div className="opening">
+        <Brand />
       </div>
     );
-  }
-
-  if (authed) return <>{children}</>;
-
-  const handleLogin = async (e: FormEvent) => {
+  if (welcome) return <ConnectTelegram user={welcome} done={() => showWelcome(undefined)} />;
+  if (mode === "user") return children;
+  async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    setLoading(true);
+    const fd = new FormData(e.currentTarget);
+    setBusy(true);
     setError("");
     try {
-      if (mode === "email") {
-        await authApi.loginWithEmail(email, password);
-      } else {
-        await authApi.loginWithApiKey(apiKey);
+      const user = key
+        ? await authApi.loginWithApiKey(String(fd.get("key")).trim())
+        : await authApi.loginWithEmail(String(fd.get("email")).trim(), String(fd.get("password")));
+      const params = new URLSearchParams(location.search);
+      if (params.has("key"))
+        history.replaceState(null, "", user.role === "superadmin" && params.has("admin") ? "/?admin" : "/");
+      if (user.telegram_role && !new URLSearchParams(location.search).has("incident")) {
+        const connection = await req<{ targets: { tenant_id: string; role: string }[] }>(
+          "/notifications/targets",
+        ).catch(() => undefined);
+        const connected = connection?.targets.some(
+          (t) => t.tenant_id === user.tenant_id && t.role === user.telegram_role,
+        );
+        if (!connected) showWelcome(user);
       }
-      setAuthed(true);
-    } catch {
-      setError(mode === "email" ? "Неверный email или пароль" : "Неверный ключ доступа");
+      setMode("user");
+    } catch (e) {
+      setError(
+        e instanceof TypeError ? "Сервер недоступен. Проверьте подключение." : "Проверьте данные для входа.",
+      );
     } finally {
-      setLoading(false);
+      setBusy(false);
     }
-  };
-
+  }
   return (
-    <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4" style={{ background: "var(--bg)" }}>
-      <div className="atmosphere" />
-      <div className="atmosphere-grid" />
-
-      <form
-        onSubmit={handleLogin}
-        className="w-full max-w-[400px] space-y-6 glass-card p-8 relative border-glow panel-enter"
-      >
-        <div className="text-center space-y-3">
-          <div
-            className="w-16 h-16 rounded-2xl flex items-center justify-center mx-auto glow-cyan"
-            style={{ background: "linear-gradient(135deg, #22d3ee, #2dd4bf)" }}
-          >
-            <ShieldAlert size={30} color="#061018" strokeWidth={2.2} />
+    <main className="signin">
+      <section>
+        <Brand />
+        <form className="form" onSubmit={submit}>
+          <h1>Вход в кабинет</h1>
+          <p>Видеонаблюдение и контроль сервиса</p>
+          <div className="seg">
+            {[true, false].map((k) => (
+              <button
+                type="button"
+                className={k === key ? "on" : ""}
+                key={+k}
+                onClick={() => {
+                  setKey(k);
+                  setError("");
+                }}
+              >
+                {k ? <KeyRound size={16} /> : <Mail size={16} />}
+                {k ? "Ключ доступа" : "Почта"}
+              </button>
+            ))}
           </div>
-          <div>
-            <h1 className="font-display text-3xl font-bold tracking-tight" style={{ color: "var(--text)" }}>
-              SENTINEL
-            </h1>
-            <p className="mt-1.5 text-sm leading-relaxed" style={{ color: "var(--text-dim)" }}>
-              AI-платформа контроля салонов. Один вход — все объекты.
-            </p>
-          </div>
-        </div>
-
-        <div className="flex rounded-2xl glass-card-sm overflow-hidden p-1" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === "email"}
-            onClick={() => setMode("email")}
-            className="flex-1 py-2.5 text-xs font-semibold rounded-xl transition-all duration-200 flex items-center justify-center gap-1.5"
-            style={{
-              background: mode === "email" ? "linear-gradient(135deg, #22d3ee, #2dd4bf)" : "transparent",
-              color: mode === "email" ? "#061018" : "var(--text-muted)",
-            }}
-          >
-            <Mail size={13} />
-            Email
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === "apikey"}
-            onClick={() => setMode("apikey")}
-            className="flex-1 py-2.5 text-xs font-semibold rounded-xl transition-all duration-200 flex items-center justify-center gap-1.5"
-            style={{
-              background: mode === "apikey" ? "linear-gradient(135deg, #22d3ee, #2dd4bf)" : "transparent",
-              color: mode === "apikey" ? "#061018" : "var(--text-muted)",
-            }}
-          >
-            <KeyRound size={13} />
-            API Key
-          </button>
-        </div>
-
-        {mode === "email" ? (
-          <div className="space-y-3">
-            <div>
-              <label htmlFor="login-email" className="sr-only">Email</label>
+          {key ? (
+            <label>
+              Ключ доступа
               <input
-                id="login-email"
-                type="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="Email"
-                autoFocus
-                autoComplete="email"
-                className="w-full glass-input px-4 py-3.5 text-sm"
-              />
-            </div>
-            <div>
-              <label htmlFor="login-password" className="sr-only">Пароль</label>
-              <input
-                id="login-password"
                 type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Пароль"
-                autoComplete="current-password"
-                className="w-full glass-input px-4 py-3.5 text-sm"
+                name="key"
+                autoComplete="off"
+                placeholder="Вставьте ключ доступа"
+                required
               />
-            </div>
-          </div>
-        ) : (
-          <div>
-            <label htmlFor="login-apikey" className="sr-only">API Key</label>
-            <input
-              id="login-apikey"
-              type="password"
-              value={apiKey}
-              onChange={(e) => setApiKey(e.target.value)}
-              placeholder="API Key (sk-...)"
-              autoFocus
-              className="w-full glass-input px-4 py-3.5 text-sm font-mono"
-            />
-          </div>
-        )}
-
-        {error && (
-          <div
-            className="flex items-center gap-2 px-3.5 py-3 rounded-xl text-sm"
-            style={{
-              background: "rgba(251,113,133,0.08)",
-              border: "1px solid rgba(251,113,133,0.22)",
-              color: "var(--red)",
-            }}
-          >
-            <AlertCircle size={14} className="shrink-0" />
-            {error}
-          </div>
-        )}
-
-        <button
-          type="submit"
-          disabled={loading || (mode === "email" ? !email || !password : !apiKey)}
-          className="w-full btn-accent px-4 py-3.5 text-sm flex items-center justify-center gap-2"
-        >
-          {loading ? (
-            <>
-              <Loader2 size={16} className="animate-spin" />
-              Проверка…
-            </>
+            </label>
           ) : (
-            "Войти в систему"
+            <>
+              <label>
+                Электронная почта
+                <input type="email" autoComplete="email" name="email" required />
+              </label>
+              <label>
+                Пароль
+                <input type="password" name="password" autoComplete="current-password" required />
+              </label>
+            </>
           )}
-        </button>
-      </form>
-    </div>
+          {error && (
+            <span role="alert" className="err">
+              {error}
+            </span>
+          )}
+          <button className="cta" disabled={busy}>
+            {busy ? "Проверяем…" : "Войти"}
+            <ArrowRight size={17} />
+          </button>
+        </form>
+      </section>
+      <SalonMark />
+    </main>
+  );
+}
+
+function ConnectTelegram({ user, done }: { user: UserInfo; done: () => void }) {
+  const [busy, setBusy] = useState(false),
+    [error, setError] = useState(false);
+  const info = {
+    owner: "Владелец · Итоги дня и замечания, оставшиеся без ответа 15 минут.",
+    manager: "Управляющий · Готовность камер, итоги дня и замечания без ответа через 4 минуты.",
+    admin: "Смена · Критичные и важные замечания сразу после подтверждения камерой.",
+  };
+  async function connect() {
+    setBusy(true);
+    setError(false);
+    try {
+      const data = await req<{ url: string }>("/notifications/invites", {
+        method: "POST",
+        body: JSON.stringify({ role: user.telegram_role }),
+      });
+      const link = new URL(data.url);
+      if (link.origin !== "https://t.me" || !link.searchParams.has("start")) throw Error();
+      // Only a short-lived single-use grant leaves the console.
+      done();
+      location.assign(link.href);
+    } catch {
+      setError(true);
+      setBusy(false);
+    }
+  }
+  return (
+    <main className="signin">
+      <section>
+        <Brand />
+        <div className="form" style={{ width: "min(370px,100%)" }}>
+          <CheckCircle2 size={32} color="#16a37f" />
+          <h1>{user.tenant_name}</h1>
+          <p>{user.telegram_role && info[user.telegram_role]}</p>
+          <div className="notice">
+            Нажмите «Запустить» в Telegram. Салон и роль уже выбраны. Повторно вводить ключ не нужно.
+          </div>
+          {error && (
+            <span role="alert" className="err">
+              Не удалось открыть Telegram. Повторите или подключитесь позже в разделе «Уведомления».
+            </span>
+          )}
+          <button className="cta" onClick={connect} disabled={busy}>
+            <Send size={17} />
+            {busy ? "Подключаем…" : "Подключить Telegram"}
+          </button>
+          <button className="link" disabled={busy} onClick={done}>
+            Перейти в кабинет <ArrowRight size={16} />
+          </button>
+        </div>
+      </section>
+      <SalonMark />
+    </main>
   );
 }

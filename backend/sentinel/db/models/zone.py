@@ -16,6 +16,8 @@ class ZoneType(str, enum.Enum):
     WAITING = "waiting"
     SERVICE = "service"
     ENTRANCE = "entrance"
+    STAFF_DESK = "staff_desk"
+    GUEST_DESK = "guest_desk"
     STAFF_ONLY = "staff_only"
     CUSTOM = "custom"
 

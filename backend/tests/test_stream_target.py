@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 import datetime
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi import HTTPException
+
+from sentinel.api.routes import cameras
+from sentinel.core.auth import TenantContext
+from sentinel.db import base
+from sentinel.db.models.camera import CameraRecord
+from sentinel.pipeline import camera
 
 from sentinel.pipeline.camera import CameraConfig, CameraReader
 from sentinel.pipeline.manager import PipelineManager
@@ -109,7 +116,8 @@ def test_legacy_placeholder_is_listed_but_not_opened_or_rewritten():
 
 
 @pytest.mark.asyncio
-async def test_demo_is_not_online_before_a_frame():
+async def test_demo_is_not_online_before_a_frame(monkeypatch):
+    monkeypatch.setattr(camera.cfg, "DEMO_MODE", True)
     reader = CameraReader(CameraConfig(id="demo-1", url="demo", fps_inference=20))
     assert reader.state.status == "connecting"
     assert reader.state.frames_received == 0
@@ -246,3 +254,53 @@ def test_committed_reimport_replaces_placeholder_without_showing_ticket():
     assert row["stream_status"] == "connecting"
     assert ticket not in row["url"]
     assert "?" not in row["url"]
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", ["demo", " DeMo "])
+async def test_demo_disabled_blocks_api_manager_and_reader(url, monkeypatch):
+    monkeypatch.setattr(camera.cfg, "DEMO_MODE", False)
+    admin = TenantContext("__all__", "superadmin")
+    request = cameras.AddCameraRequest(id="source", tenant_id="tenant", url=url)
+    db = AsyncMock()
+    with pytest.raises(HTTPException) as create:
+        await cameras.add_camera(request, admin, db)
+    with pytest.raises(HTTPException) as probe:
+        await cameras.test_connection(cameras.TestConnectionRequest(url=url), admin)
+    assert create.value.status_code == probe.value.status_code == 422
+    db.get.assert_not_awaited()
+    db.commit.assert_not_awaited()
+
+    config = CameraConfig(id="source", url=url)
+    manager = PipelineManager()
+    with pytest.raises(RuntimeError, match="отключены"):
+        manager.add_camera(config)
+    assert not manager.list_cameras() and not manager._tasks
+    reader = CameraReader(config)
+    assert await anext(reader.stream(), None) is None
+    assert reader.state.frames_received == 0
+
+
+@pytest.mark.asyncio
+async def test_existing_demo_row_is_skipped_without_deletion(monkeypatch):
+    saved = CameraRecord(id="test", url="demo", source_type="stream", tenant_id="tenant")
+    real = CameraRecord(id="real", url="", source_type="hikconnect_openapi", tenant_id="tenant")
+    session = AsyncMock()
+    result = MagicMock()
+    result.scalars.return_value.all.return_value = [saved, real]
+    session.execute.return_value = result
+    session.__aenter__.return_value = session
+    monkeypatch.setattr(base, "AsyncSessionLocal", lambda: session)
+    monkeypatch.setattr(camera.cfg, "DEMO_MODE", False)
+    assert [cfg.id for cfg in await cameras.load_cameras_from_db()] == ["real"]
+    session.get.return_value = saved
+    with pytest.raises(HTTPException) as hidden:
+        await cameras.camera_diagnostics(saved.id, TenantContext("tenant", "admin"), session)
+    assert hidden.value.status_code == 404
+    session.delete.assert_not_awaited()
+    session.commit.assert_not_awaited()
+    monkeypatch.setattr(camera.cfg, "DEMO_MODE", True)
+    configs = await cameras.load_cameras_from_db()
+    assert [cfg.id for cfg in configs] == ["test", "real"]
+    manager = PipelineManager()
+    manager.add_camera(configs[0], start=False)
+    assert manager.list_cameras()[0]["id"] == "test"

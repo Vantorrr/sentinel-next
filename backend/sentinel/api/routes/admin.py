@@ -4,18 +4,24 @@ from __future__ import annotations
 
 import secrets
 import uuid
+from typing import Literal
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from loguru import logger
-from pydantic import BaseModel
-from sqlalchemy import func, select, update
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sentinel.core.auth import TenantContext, hash_password, require_superadmin
+from sentinel.core.auth import TelegramRole, TenantContext, hash_password, new_personal_key, require_superadmin
 from sentinel.db.base import get_db
+from sentinel.db.models.camera import CameraRecord
+from sentinel.db.models.notifications import NotificationLog, NotificationTarget
 from sentinel.db.models.person import Alert, Visit
 from sentinel.db.models.tenant import AgentRegistration, Tenant, User
+from sentinel.db.models.zone import Zone
+from sentinel.services.analytics.rules import Schedule, is_open
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -23,11 +29,13 @@ router = APIRouter(prefix="/admin", tags=["admin"])
 # ── Schemas ──────────────────────────────────────────────────────────────────
 
 class CreateTenantRequest(BaseModel):
-    name: str
-    slug: str
+    model_config = ConfigDict(str_strip_whitespace=True)
+    name: str = Field(min_length=1, max_length=255)
+    slug: str = Field(min_length=1, max_length=64)
     plan: str = "pro"
-    max_cameras: int = 8
-    contact_email: str | None = None
+    max_cameras: int = Field(default=8, ge=1)
+    contact_email: str | None = Field(default=None, max_length=255)
+    hours: Schedule | None = None
     contact_phone: str | None = None
     address: str | None = None
 
@@ -52,13 +60,33 @@ class TenantSummary(BaseModel):
     users_count: int = 0
     agents_count: int = 0
     visits_today: int = 0
+    personal_keys: int = 0
+    owner_keys: int = 0
+    shift_chats: int = 0
+    confirmed_chats: int = 0
+    reception_camera_ids: list[str] = Field(default_factory=list)
+    entrance_camera_ids: list[str] = Field(default_factory=list)
+    timezone: str
+    closed: bool
+    working_now: bool
+
+
+class PersonalKeyRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    name: str = Field(min_length=1, max_length=128)
+    telegram_role: TelegramRole
+
+
+class IssuedKey(PersonalKeyRequest):
+    id: str
+    access_key: str = Field(repr=False)
 
 
 class CreateUserRequest(BaseModel):
     email: str
     password: str
     name: str = ""
-    role: str = "admin"
+    role: Literal["admin", "viewer"] = "admin"
 
 
 class UserResponse(BaseModel):
@@ -90,7 +118,7 @@ async def create_tenant(
 ) -> CreateTenantResponse:
     existing = await db.execute(select(Tenant).where(Tenant.slug == req.slug))
     if existing.scalar_one_or_none():
-        raise HTTPException(400, f"Slug '{req.slug}' already taken")
+        raise HTTPException(400, "Код уже занят. Уточните адрес или измените код салона.")
 
     tenant = Tenant(
         id=str(uuid.uuid4()),
@@ -103,8 +131,16 @@ async def create_tenant(
         contact_phone=req.contact_phone,
         address=req.address,
     )
+    if req.hours is not None:
+        tenant.timezone = req.hours.timezone
+        tenant.schedule = req.hours.schedule
+        tenant.closed = req.hours.closed
     db.add(tenant)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(409, "Не удалось создать салон. Проверьте уникальность кода.") from None
     await db.refresh(tenant)
     logger.info("🏢 Tenant created: {} ({})", tenant.name, tenant.slug)
     return CreateTenantResponse(
@@ -123,25 +159,52 @@ async def list_tenants(
 
     result = await db.execute(select(Tenant).order_by(Tenant.created_at.desc()))
     tenants = result.scalars().all()
+    # Keep query count constant as the directory grows. Never expose a chat ID or a key here.
+    personal = User.is_active.is_(True) & User.access_key_hash.is_not(None)
+    users = {tid: (n, keys, owners) for tid, n, keys, owners in await db.execute(
+        select(User.tenant_id, func.count(), func.count().filter(personal),
+               func.count().filter(personal, User.telegram_role == "owner")).group_by(User.tenant_id)
+    )}
+    agents = dict((await db.execute(
+        select(AgentRegistration.tenant_id, func.count()).group_by(AgentRegistration.tenant_id)
+    )).all())
+    visits = dict((await db.execute(
+        select(Visit.tenant_id, func.count()).where(Visit.entered_at >= today_start).group_by(Visit.tenant_id)
+    )).all())
+    delivered = select(NotificationLog.id).where(
+        NotificationLog.target_id == NotificationTarget.id,
+        NotificationLog.tenant_id == NotificationTarget.tenant_id,
+        NotificationLog.status == "sent", NotificationLog.message_id.is_not(None),
+    ).exists()
+    chats = {tid: (n, sent) for tid, n, sent in await db.execute(
+        select(NotificationTarget.tenant_id, func.count(), func.count().filter(delivered))
+        .where(NotificationTarget.role == "admin", NotificationTarget.tenant_id.is_not(None))
+        .group_by(NotificationTarget.tenant_id)
+    )}
+    zone_types: dict[str, dict[str, set[str]]] = {}
+    for tid, camera_id, kind, required in await db.execute(
+        select(Zone.tenant_id, Zone.camera_id, Zone.zone_type, Zone.staff_required)
+        .join(CameraRecord, (Zone.camera_id == CameraRecord.id) & (Zone.tenant_id == CameraRecord.tenant_id))
+        .where(Zone.is_active.is_(True), CameraRecord.enabled.is_(True),
+               Zone.zone_type.in_(["entrance", "reception", "staff_desk"]))
+    ):
+        if kind != "reception" or required:
+            zone_types.setdefault(tid, {}).setdefault(camera_id, set()).add(kind)
     out: list[TenantSummary] = []
     for t in tenants:
-        users_q = await db.execute(
-            select(func.count()).select_from(User).where(User.tenant_id == t.id)
-        )
-        agents_q = await db.execute(
-            select(func.count()).select_from(AgentRegistration).where(AgentRegistration.tenant_id == t.id)
-        )
-        visits_q = await db.execute(
-            select(func.count()).select_from(Visit)
-            .where(Visit.tenant_id == t.id, Visit.entered_at >= today_start)
-        )
+        n, keys, owners = users.get(t.id, (0, 0, 0))
+        count, sent = chats.get(t.id, (0, 0))
+        zones = zone_types.get(t.id, {})
         out.append(TenantSummary(
             id=t.id, name=t.name, slug=t.slug, plan=t.plan,
             max_cameras=t.max_cameras, is_active=t.is_active,
             created_at=t.created_at.isoformat() if t.created_at else "",
-            users_count=users_q.scalar() or 0,
-            agents_count=agents_q.scalar() or 0,
-            visits_today=visits_q.scalar() or 0,
+            users_count=n, personal_keys=keys, owner_keys=owners,
+            agents_count=agents.get(t.id, 0), visits_today=visits.get(t.id, 0),
+            shift_chats=count, confirmed_chats=sent,
+            reception_camera_ids=sorted(k for k, v in zones.items() if {"reception", "staff_desk"} <= v),
+            entrance_camera_ids=sorted(k for k, v in zones.items() if "entrance" in v),
+            timezone=t.timezone, closed=t.closed, working_now=is_open(t, now),
         ))
     return out
 
@@ -172,7 +235,8 @@ async def get_tenant(
         "address": tenant.address,
         "created_at": tenant.created_at.isoformat() if tenant.created_at else "",
         "users": [
-            {"id": u.id, "email": u.email, "name": u.name, "role": u.role, "is_active": u.is_active}
+            {"id": u.id, "email": "" if u.access_key_hash else u.email, "name": u.name,
+             "role": u.role, "is_active": u.is_active, "telegram_role": u.telegram_role}
             for u in users.scalars()
         ],
         "agents": [
@@ -240,11 +304,12 @@ async def set_telegram(
     tenant = await db.get(Tenant, body.tenant_id)
     if not tenant:
         raise HTTPException(404, "Tenant not found")
-    await db.execute(
-        update(Tenant).where(Tenant.id == body.tenant_id).values(
-            telegram_chat_id=body.telegram_chat_id,
-        )
-    )
+    from sentinel.services.notifications.links import set_legacy_chat
+
+    chat_id = (body.telegram_chat_id or "").strip() or None
+    if chat_id and (len(chat_id) > 20 or not chat_id.removeprefix("-").isdigit()):
+        raise HTTPException(422, "Требуется числовой идентификатор чата")
+    await set_legacy_chat(db, tenant, chat_id)
     await db.commit()
     return {"updated": body.tenant_id}
 
@@ -267,6 +332,31 @@ async def delete_tenant(
 
 
 # ── User management ──────────────────────────────────────────────────────────
+
+@router.post("/tenants/{tenant_id}/access-keys", response_model=IssuedKey, status_code=201)
+async def create_access_key(
+    tenant_id: str,
+    req: PersonalKeyRequest,
+    response: Response,
+    _: TenantContext = Depends(require_superadmin),
+    db: AsyncSession = Depends(get_db),
+) -> IssuedKey:
+    tenant = await db.get(Tenant, tenant_id)
+    if not tenant or not tenant.is_active:
+        raise HTTPException(404, "Активный салон не найден")
+    user_id = str(uuid.uuid4())
+    key, digest = new_personal_key()
+    # These accounts have no password credential. All three Telegram roles
+    # are salon administrators in the web cabinet, never network operators.
+    db.add(User(
+        id=user_id, tenant_id=tenant_id, name=req.name,
+        email=f"{user_id}@access.invalid", password_hash="!",
+        role="admin", telegram_role=req.telegram_role, access_key_hash=digest, is_active=True,
+    ))
+    await db.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return IssuedKey(id=user_id, access_key=key, name=req.name, telegram_role=req.telegram_role)
+
 
 @router.post("/tenants/{tenant_id}/users", response_model=UserResponse, status_code=201)
 async def create_user(

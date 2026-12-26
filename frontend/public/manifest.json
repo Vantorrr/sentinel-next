@@ -1,12 +1,12 @@
 {
-  "name": "Sentinel-Next",
+  "name": "Sentinel · Контроль сервиса",
   "short_name": "Sentinel",
-  "description": "AI-powered business surveillance & intelligence platform",
+  "description": "Камеры, замечания и отчёты по стандартам сервиса",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#07090f",
-  "theme_color": "#07090f",
+  "background_color": "#f6f7fb",
+  "theme_color": "#ffffff",
   "orientation": "any",
   "icons": [
     {

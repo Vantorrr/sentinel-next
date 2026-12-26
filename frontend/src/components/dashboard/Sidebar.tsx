@@ -1,168 +1,273 @@
 "use client";
-
+import { useEffect, useRef, useState } from "react";
 import {
-  Activity,
-  Bot,
-  Camera,
+  BookOpen,
+  Building2,
+  ChartNoAxesCombined,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  ClipboardList,
+  Clapperboard,
   LayoutDashboard,
-  Map,
-  MapPin,
-  Settings,
-  ShieldAlert,
+  LogOut,
+  MapPinned,
+  Ellipsis,
+  PanelsTopLeft,
+  Scan,
+  Search,
+  Send,
+  Settings2,
+  Sparkles,
   Users,
+  Video,
+  X,
 } from "lucide-react";
-import type { Tab } from "./DashboardShell";
-import { useSentinelStore } from "@/lib/store";
-import { HealthPanel } from "./HealthPanel";
+import { Brand } from "../LoginGate";
+import { InstallPrompt } from "../InstallPrompt";
+import { authApi } from "@/lib/api";
+import type { Salon } from "@/lib/pilot";
 
-interface Props {
-  activeTab: Tab;
-  onTabChange: (t: Tab) => void;
-  onChatToggle: () => void;
-  showAdmin?: boolean;
+export const nav = {
+  overview: ["Обзор", LayoutDashboard],
+  alerts: ["Замечания", ClipboardList],
+  cameras: ["Камеры", Video],
+  book: ["Красная книга", BookOpen],
+  analytics: ["Аналитика", ChartNoAxesCombined],
+  zones: ["Зоны камер", Scan],
+  notifications: ["Уведомления", Send],
+  schedule: ["Расписание", Settings2],
+  events: ["Лента событий", Clapperboard],
+  persons: ["Люди", Users],
+  heatmap: ["Карта активности", MapPinned],
+  admin: ["Салоны и доступы", Building2],
+} as const;
+export type Tab = keyof typeof nav;
+
+const primary: Tab[] = ["overview", "cameras", "alerts", "book"];
+
+export function MobileTabs({
+  active,
+  go,
+  unread,
+  open,
+  menu,
+}: Pick<Props, "active" | "go" | "unread" | "open"> & { menu: () => void }) {
+  return (
+    <nav className="mobileTabs" aria-label="Быстрый доступ" inert={open}>
+      {primary.map((id) => {
+        const [title, Icon] = nav[id];
+        return (
+          <button
+            key={id}
+            aria-label={title}
+            aria-current={active === id ? "page" : undefined}
+            onClick={() => go(id)}
+          >
+            <span>
+              <Icon size={22} />
+              {id === "alerts" && unread > 0 && <b aria-hidden>{unread > 99 ? "99+" : unread}</b>}
+            </span>
+            {id === "book" ? "Книга" : title}
+          </button>
+        );
+      })}
+      <button
+        aria-label="Меню"
+        aria-controls="sections"
+        aria-expanded={open}
+        aria-current={!primary.includes(active) ? "page" : undefined}
+        onClick={menu}
+      >
+        <span>
+          <Ellipsis size={24} />
+        </span>
+        Ещё
+      </button>
+    </nav>
+  );
 }
 
-const NAV: { id: Tab; label: string; icon: React.ElementType }[] = [
-  { id: "overview", label: "Обзор", icon: LayoutDashboard },
-  { id: "cameras", label: "Камеры", icon: Camera },
-  { id: "zones", label: "Зоны", icon: MapPin },
-  { id: "heatmap", label: "Карта", icon: Map },
-  { id: "analytics", label: "Аналитика", icon: Activity },
-  { id: "persons", label: "Люди", icon: Users },
-];
+type Props = {
+  active: Tab;
+  go: (tab: Tab) => void;
+  salons: Salon[];
+  salon: string;
+  choose: (id: string) => void;
+  close: () => void;
+  open: boolean;
 
-export function Sidebar({ activeTab, onTabChange, onChatToggle, showAdmin }: Props) {
-  const unreadAlerts = useSentinelStore((s) => s.unreadAlerts);
-  const clearAlerts = useSentinelStore((s) => s.clearAlerts);
-  const occupancy = useSentinelStore((s) => s.occupancyCurrent);
-
-  const tabs = showAdmin
-    ? [...NAV, { id: "admin" as Tab, label: "Админ", icon: Settings }]
-    : NAV;
-
+  unread: number;
+  ask: () => void;
+};
+export function Sidebar({ active, go, salons, salon, choose, close, open, unread, ask }: Props) {
+  const [picker, setPicker] = useState(false),
+    [search, setSearch] = useState(""),
+    [more, setMore] = useState(false);
+  const superuser = authApi.isSuperadmin();
+  const user = authApi.getUser();
+  const dismiss = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const previous = document.activeElement;
+    dismiss.current?.focus({ preventScroll: true });
+    return () => {
+      if (previous instanceof HTMLElement) previous.focus({ preventScroll: true });
+    };
+  }, [open]);
+  const title = salons.find((x) => x.id === salon)?.name || (superuser ? "Все салоны" : user?.tenant_name);
+  const name = user?.name || user?.email || "Пользователь";
+  const links = (keys: Tab[]) =>
+    keys.map((id) => {
+      const [label, Icon] = nav[id];
+      return (
+        <button
+          key={id}
+          onClick={() => go(id)}
+          className={active === id ? "active" : ""}
+          aria-current={active === id ? "page" : undefined}
+        >
+          <Icon size={19} />
+          {label}
+          {id === "alerts" && unread > 0 && <b className="counter">{unread}</b>}
+        </button>
+      );
+    });
   return (
     <>
-      <aside className="hidden lg:flex w-64 flex-col py-5 border-r shrink-0 glass-surface relative z-[2]">
-        <div className="px-4 mb-6 flex items-center gap-3">
-          <div
-            className="w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 glow-cyan"
-            style={{ background: "linear-gradient(135deg, #22d3ee, #2dd4bf)" }}
-          >
-            <ShieldAlert size={18} color="#061018" strokeWidth={2.5} />
-          </div>
-          <div>
-            <p className="font-display font-bold text-[15px] tracking-wide" style={{ color: "var(--text)" }}>
-              SENTINEL
-            </p>
-            <p className="text-[10px] font-mono tracking-wider" style={{ color: "var(--text-dim)" }}>
-              NEXT · 2026
-            </p>
-          </div>
+      {open && <button className="veil" aria-label="Скрыть панель" onClick={close} />}
+      <aside id="sections" className={`side ${open ? "shown" : ""}`} aria-label="Разделы кабинета">
+        <div className="row">
+          <Brand />
+          <button className="hamb" ref={dismiss} onClick={close} aria-label="Закрыть меню">
+            <X />
+          </button>
         </div>
-
-        <div className="mx-3 mb-5 px-3.5 py-3.5 rounded-2xl glass-card-sm flex items-center justify-between">
-          <div>
-            <p className="text-[10px] uppercase tracking-[0.14em] font-mono" style={{ color: "var(--text-dim)" }}>
-              В зале
-            </p>
-            <p className="text-[11px] mt-0.5" style={{ color: "var(--text-muted)" }}>сейчас онлайн</p>
-          </div>
-          <span className="text-3xl font-bold font-mono" style={{ color: "var(--accent)" }}>
-            {occupancy}
+        <button
+          className="location"
+          disabled={!superuser}
+          aria-expanded={picker}
+          onClick={() => {
+            setPicker(!picker);
+            setSearch("");
+          }}
+        >
+          <span className="lotus">
+            <svg
+              width="26"
+              viewBox="0 0 32 32"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.7"
+              strokeLinejoin="round"
+            >
+              <path d="M16 26C10 22 7 15 16 4c9 11 6 18 0 22ZM16 26C5 26 3 19 2 11c8 2 12 6 14 15Zm0 0c11 0 13-7 14-15-8 2-12 6-14 15Z" />
+            </svg>
           </span>
-        </div>
+          <span>
+            <strong>Вай Тай</strong>
+            <small>{title?.replace(/^Вай Тай /, "")}</small>
+          </span>
+          {superuser && <ChevronDown size={16} />}
+        </button>
+        {picker && (
+          <>
+            <button className="dismiss" aria-label="Отменить" onClick={() => setPicker(false)} />
+            <div className="picker sheet">
+              <label>
+                <Search size={16} />
+                <input
+                  autoFocus
+                  placeholder="Найти салон"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                />
+              </label>
+              {[{ id: "", name: "Все салоны" }, ...salons]
+                .filter((x) => x.name.toLowerCase().includes(search.toLowerCase()))
+                .map((x) => (
+                  <button
+                    key={x.id}
+                    onClick={() => {
+                      choose(x.id);
+                      setPicker(false);
+                      close();
+                    }}
+                  >
+                    {x.name}
+                    {x.id === salon && <Check size={16} />}
+                  </button>
+                ))}
+            </div>
+          </>
+        )}
+        <nav className="sidenav" aria-label="Все разделы">
+          <div className="primaryLinks">{links(primary)}</div>
+          {links(["analytics"])}
+          <hr />
+          {links(["notifications", "zones", "schedule"])}
 
-        <nav className="flex-1 flex flex-col gap-1 px-2.5">
-          {tabs.map(({ id, label, icon: Icon }) => {
-            const active = activeTab === id;
-            return (
-              <button
-                key={id}
-                onClick={() => onTabChange(id)}
-                aria-label={label}
-                className={`flex items-center gap-3 px-3.5 py-2.5 rounded-xl transition-all duration-200 w-full text-left ${
-                  active ? "glass-nav-active" : ""
-                }`}
-                style={{
-                  background: active ? undefined : "transparent",
-                  color: active ? undefined : "var(--text-dim)",
-                  border: active ? undefined : "1px solid transparent",
-                }}
-              >
-                <Icon size={18} strokeWidth={active ? 2.4 : 1.6} />
-                <span className="text-sm font-medium">{label}</span>
-              </button>
-            );
-          })}
+          <button onClick={() => setMore(!more)}>
+            <PanelsTopLeft size={19} />
+            Инструменты
+            {more ? (
+              <ChevronUp className="ml-auto" size={15} />
+            ) : (
+              <ChevronDown className="ml-auto" size={15} />
+            )}
+          </button>
+          {more && links(["events", "persons", "heatmap"])}
+          {superuser && links(["admin"])}
         </nav>
-
-        <div className="px-2.5 mt-3 space-y-2">
+        <div className="lower">
+          <button className="ask" onClick={ask}>
+            <Sparkles size={18} />
+            AI-ассистент
+          </button>
+          <InstallPrompt />
           <button
-            onClick={onChatToggle}
-            aria-label="AI Ассистент"
-            className="flex items-center gap-3 px-3.5 py-2.5 rounded-xl transition-all w-full text-left glass-card-sm"
-            style={{
-              color: "var(--ai)",
-              borderColor: "rgba(94,234,212,0.22)",
+            className="profile"
+            title="Выйти"
+            onClick={async () => {
+              if ("serviceWorker" in navigator && "PushManager" in window) {
+                try {
+                  const reg = await navigator.serviceWorker.getRegistration();
+                  const sub = await reg?.pushManager.getSubscription();
+                  await sub?.unsubscribe();
+                } catch {
+                  /* Logging out must work offline as well. */
+                }
+              }
+              authApi.logout();
+              location.assign("/?login");
             }}
           >
-            <Bot size={18} />
-            <span className="text-sm font-medium">AI Ассистент</span>
+            <span className="avatar">
+              {name
+                .split(" ")
+                .slice(0, 2)
+                .map((s) => s[0])
+                .join("")
+                .toUpperCase()}
+            </span>
+            <span>
+              <strong>{name}</strong>
+              <small>
+                {superuser
+                  ? "Суперадмин"
+                  : user?.role === "viewer"
+                    ? "Наблюдатель"
+                    : user?.telegram_role === "owner"
+                      ? "Владелец"
+                      : user?.telegram_role === "admin"
+                        ? "Смена"
+                        : "Управляющий"}
+              </small>
+            </span>
+            <LogOut size={17} />
           </button>
-
-          {unreadAlerts > 0 && (
-            <button
-              onClick={clearAlerts}
-              aria-label={`${unreadAlerts} алертов — очистить`}
-              className="flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-xs w-full glass-card-sm"
-              style={{
-                color: "var(--red)",
-                borderColor: "rgba(251,113,133,0.25)",
-              }}
-            >
-              <ShieldAlert size={14} />
-              <span>{unreadAlerts} алерт(а)</span>
-            </button>
-          )}
-
-          <HealthPanel />
         </div>
       </aside>
-
-      <nav
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 glass-surface border-t flex items-stretch overflow-x-auto no-scrollbar"
-        style={{
-          height: 64,
-          paddingBottom: "env(safe-area-inset-bottom, 0px)",
-          borderColor: "var(--glass-border)",
-          WebkitOverflowScrolling: "touch",
-        }}
-      >
-        {tabs.map(({ id, label, icon: Icon }) => {
-          const active = activeTab === id;
-          return (
-            <button
-              key={id}
-              onClick={() => onTabChange(id)}
-              aria-label={label}
-              className="flex flex-col items-center justify-center gap-1 shrink-0 min-w-[56px] px-2 min-h-[44px] transition-colors duration-150"
-              style={{ color: active ? "var(--accent)" : "var(--text-dim)" }}
-            >
-              <Icon size={18} strokeWidth={active ? 2.4 : 1.6} />
-              <span className="text-[9px] font-medium leading-none whitespace-nowrap">{label}</span>
-            </button>
-          );
-        })}
-        <button
-          onClick={onChatToggle}
-          aria-label="AI Ассистент"
-          className="flex flex-col items-center justify-center gap-1 shrink-0 min-w-[56px] px-2 min-h-[44px]"
-          style={{ color: "var(--ai)" }}
-        >
-          <Bot size={18} />
-          <span className="text-[9px] font-medium leading-none">AI</span>
-        </button>
-      </nav>
     </>
   );
 }

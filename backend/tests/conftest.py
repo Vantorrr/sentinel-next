@@ -29,9 +29,13 @@ def event_loop():
 @pytest_asyncio.fixture
 async def client() -> AsyncGenerator[AsyncClient, None]:
     from sentinel.main import app
+    from sentinel.db.base import engine
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as c:
-        yield c
+        try:
+            yield c
+        finally:
+            await engine.dispose()
 
 
 @pytest_asyncio.fixture

@@ -1,6 +1,6 @@
 "use client";
 
-import { ShieldAlert, WifiOff } from "lucide-react";
+import { WifiOff } from "lucide-react";
 
 export default function OfflinePage() {
   return (

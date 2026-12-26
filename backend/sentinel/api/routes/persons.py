@@ -44,8 +44,10 @@ async def enroll_person(
     tenant: TenantContext = Depends(get_current_tenant),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    if tenant.tenant_id == "__all__":
-        raise HTTPException(400, "Superadmin cannot enroll persons — switch to a tenant context")
+    if not tenant.tenant_id or tenant.tenant_id == "__all__":
+        raise HTTPException(400, "Select a salon to enroll a person")
+    if tenant.role != "admin":
+        raise HTTPException(403, "Требуются права администратора салона.")
     content = await photo.read()
     pil_img = Image.open(io.BytesIO(content)).convert("RGB")
     image_np = np.array(pil_img)[:, :, ::-1].copy()
@@ -60,12 +62,16 @@ async def enroll_person(
 
     person_id = str(uuid.uuid4())
 
-    await manager._reid.register(
-        person_id=person_id,
-        name=name,
-        category=category.value,
-        embedding=embedding,
-    )
+    try:
+        await manager._reid.register(
+            tenant_id=tenant.tenant_id,
+            person_id=person_id,
+            name=name,
+            category=category.value,
+            embedding=embedding,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(503, "Хранилище лиц недоступно.") from exc
 
     person = Person(
         id=person_id,
@@ -89,7 +95,7 @@ async def list_persons(
     db: AsyncSession = Depends(get_db),
 ) -> list[PersonOut]:
     stmt = select(Person)
-    if tenant.tenant_id != "__all__":
+    if tenant.role != "superadmin" or tenant.tenant_id != "__all__":
         stmt = stmt.where(Person.tenant_id == tenant.tenant_id)
     if category:
         stmt = stmt.where(Person.category == category)
@@ -105,7 +111,7 @@ async def get_person(
     db: AsyncSession = Depends(get_db),
 ) -> PersonOut:
     stmt = select(Person).where(Person.id == person_id)
-    if tenant.tenant_id != "__all__":
+    if tenant.role != "superadmin" or tenant.tenant_id != "__all__":
         stmt = stmt.where(Person.tenant_id == tenant.tenant_id)
     p = (await db.execute(stmt)).scalar_one_or_none()
     if not p:

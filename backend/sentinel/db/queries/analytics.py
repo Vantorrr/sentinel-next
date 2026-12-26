@@ -29,7 +29,7 @@ async def get_visits(
 
     stmt = (
         select(Visit, Person)
-        .outerjoin(Person, Visit.person_id == Person.id)
+        .outerjoin(Person, (Visit.person_id == Person.id) & (Visit.tenant_id == Person.tenant_id))
         .where(Visit.entered_at >= start, Visit.entered_at <= end)
     )
     if tenant_id != SUPERADMIN_TENANT:
@@ -65,7 +65,7 @@ async def get_alerts(
 ) -> list[dict[str, Any]]:
     # '+' in query strings is often decoded as space — restore timezone offset
     start = datetime.fromisoformat(start_iso.replace(" ", "+"))
-    stmt = select(Alert).where(Alert.created_at >= start)
+    stmt = select(Alert).where(Alert.created_at >= start, Alert.status.not_in(("false_positive", "disputed")))
     if tenant_id != SUPERADMIN_TENANT:
         stmt = stmt.where(Alert.tenant_id == tenant_id)
     if severity != "all":
@@ -78,6 +78,8 @@ async def get_alerts(
             "id": a.id,
             "type": a.type,
             "severity": a.severity,
+            "status": a.status,
+            "remark_code": a.remark_code,
             "description": a.description,
             "camera_id": a.camera_id,
             "acknowledged": a.acknowledged,

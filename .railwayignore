@@ -1,0 +1,11 @@
+.git
+**/.venv
+**/.env*
+**/node_modules
+**/.next
+**/__pycache__
+**/.pytest_cache
+**/logs
+**/data
+.playwright-cli
+.local

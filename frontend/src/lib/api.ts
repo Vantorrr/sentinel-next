@@ -1,10 +1,10 @@
-const BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000/api/v1";
+export const BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000/api/v1";
 const AUTH_BASE = process.env.NEXT_PUBLIC_API_URL?.replace("/api/v1", "") ?? "http://localhost:8000";
-const API_KEY = process.env.NEXT_PUBLIC_API_KEY ?? "";
+const API_KEY = "";
 
 // ── Auth headers ────────────────────────────────────────────────────────────
 
-function authHeaders(): HeadersInit {
+export function authHeaders(): HeadersInit {
   const h: Record<string, string> = { "Content-Type": "application/json" };
   const token = typeof window !== "undefined"
     ? localStorage.getItem("sentinel_token") ?? API_KEY
@@ -15,7 +15,7 @@ function authHeaders(): HeadersInit {
   return h;
 }
 
-async function req<T>(path: string, opts?: RequestInit): Promise<T> {
+export async function req<T>(path: string, opts?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
     headers: authHeaders(),
     ...opts,
@@ -27,12 +27,16 @@ async function req<T>(path: string, opts?: RequestInit): Promise<T> {
     throw new Error("Unauthorized");
   }
   if (!res.ok) throw new Error(`API error ${res.status}: ${await res.text()}`);
+  if (res.status === 204) return undefined as T;
   return res.json() as Promise<T>;
 }
 
 // ── User info ───────────────────────────────────────────────────────────────
 
+export type TelegramRole = "owner" | "manager" | "admin";
+
 export interface UserInfo {
+  telegram_role?: TelegramRole;
   id: string;
   email: string;
   name: string;
@@ -111,6 +115,15 @@ export interface TenantSummary {
   users_count: number;
   agents_count: number;
   visits_today: number;
+  personal_keys: number;
+  owner_keys: number;
+  shift_chats: number;
+  confirmed_chats: number;
+  reception_camera_ids: string[];
+  entrance_camera_ids: string[];
+  timezone: string;
+  closed: boolean;
+  working_now: boolean;
 }
 
 export interface TenantDetail extends TenantSummary {
@@ -118,7 +131,7 @@ export interface TenantDetail extends TenantSummary {
   contact_email?: string;
   contact_phone?: string;
   address?: string;
-  users: { id: string; email: string; name: string; role: string; is_active: boolean }[];
+  users: { id: string; email: string; name: string; role: string; is_active: boolean; telegram_role?: TelegramRole }[];
   agents: { id: string; agent_name: string; hostname: string; status: string; cameras_count: number; last_heartbeat?: string }[];
 }
 
@@ -140,7 +153,11 @@ async function adminReq<T>(path: string, opts?: RequestInit): Promise<T> {
   if (res.status === 401 || res.status === 403) {
     throw new Error("Access denied");
   }
-  if (!res.ok) throw new Error(`Admin API error ${res.status}`);
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(typeof body?.detail === "string" ? body.detail : "Проверьте данные и повторите попытку.");
+  }
+  if (res.status === 204) return undefined as T;
   return res.json() as Promise<T>;
 }
 
@@ -148,7 +165,7 @@ export const adminApi = {
   stats: () => adminReq<GlobalStats>("/admin/stats"),
   listTenants: () => adminReq<TenantSummary[]>("/admin/tenants"),
   getTenant: (id: string) => adminReq<TenantDetail>(`/admin/tenants/${id}`),
-  createTenant: (data: { name: string; slug: string; plan?: string; max_cameras?: number; contact_email?: string }) =>
+  createTenant: (data: { name: string; slug: string; plan?: string; max_cameras?: number; contact_email?: string; hours?: import("./pilot").Plan }) =>
     adminReq<{ id: string; name: string; slug: string; api_key: string }>("/admin/tenants", {
       method: "POST",
       body: JSON.stringify(data),
@@ -167,6 +184,11 @@ export const adminApi = {
     }),
   deleteTenant: (id: string) =>
     adminReq<{ deleted: string }>(`/admin/tenants/${id}`, { method: "DELETE" }),
+  issueKey: (tenantId: string, name: string, telegram_role: TelegramRole) =>
+    adminReq<{ id: string; access_key: string; name: string; telegram_role: TelegramRole }>(
+      `/admin/tenants/${tenantId}/access-keys`,
+      { method: "POST", body: JSON.stringify({name, telegram_role}) },
+    ),
   deleteUser: (tenantId: string, userId: string) =>
     adminReq<{ deleted: string }>(`/admin/tenants/${tenantId}/users/${userId}`, { method: "DELETE" }),
 };
@@ -224,7 +246,7 @@ export const hikconnectApi = {
     }),
   listCameras: () =>
     req<{ cameras: HikCamera[] }>("/hikconnect/cameras"),
-  importCamera: (body: { device_serial: string; channel_no?: number; name?: string; location_id?: string; quality?: number }) =>
+  importCamera: (body: { device_serial: string; channel_no?: number; name?: string; location_id?: string; quality?: number; tenant_id?: string; hik_team?: string; poll_interval_sec?: number }) =>
     req<Camera>("/hikconnect/import", { method: "POST", body: JSON.stringify(body) }),
   refreshStream: (cameraId: string) =>
     req<{ refreshed: string; url: string }>(`/hikconnect/refresh/${cameraId}`, { method: "POST" }),
@@ -296,16 +318,6 @@ export const zonesApi = {
     ),
 };
 
-// ── Telegram ────────────────────────────────────────────────────
-
-export const tenantApi = {
-  setTelegramChat: (tenantId: string, chatId: string) =>
-    adminReq<{ updated: string }>("/admin/telegram", {
-      method: "PUT",
-      body: JSON.stringify({ tenant_id: tenantId, telegram_chat_id: chatId }),
-    }),
-};
-
 // ── Analytics ───────────────────────────────────────────────────────────────
 
 export interface RedBookRemarksResponse {
@@ -333,16 +345,64 @@ export const analyticsApi = {
 // ── Chat ────────────────────────────────────────────────────────────────────
 
 export const chatApi = {
-  ask: (question: string, history: ChatMessage[]) =>
-    req<{ answer: string }>("/chat/", {
+  bookStatus: (tenantId?: string, signal?: AbortSignal) =>
+    req<{ available: boolean; pages: number; ocr_pages: number; chapters: number }>(
+      "/chat/book/status" + (tenantId ? "?tenant_id=" + encodeURIComponent(tenantId) : ""),
+      { signal, cache: "no-store" },
+    ),
+  ask: (
+    question: string,
+    history: ChatMessage[],
+    mode: "auto" | "book" = "auto",
+    tenantId?: string,
+    signal?: AbortSignal,
+  ) =>
+    req<{
+      answer: string;
+      sources?: { page: number; excerpt: string; ocr: boolean }[];
+      grounded?: boolean;
+      book_available?: boolean;
+    }>("/chat/", {
       method: "POST",
-      body: JSON.stringify({ question, history }),
+      body: JSON.stringify({ question, history, mode, tenant_id: tenantId || undefined }),
+      signal,
+      cache: "no-store",
     }),
 };
 
 // ── Types ───────────────────────────────────────────────────────────────────
 
 export interface Camera {
+  tenant_id?: string;
+  source_type?: string;
+  hik_serial?: string;
+  hik_team?: string;
+  frame_width?: number;
+  frame_height?: number;
+  analysis_status?: string;
+  analysis_active?: boolean;
+  rules_active?: boolean;
+  entry_reception_checks?: string[];
+  reception_activity?: {
+    window_minutes: number;
+    occupied: number;
+    uncertain: number;
+    not_seen: number;
+    pauses: number;
+  } | null;
+  reception_timer?: {
+    state: "occupied" | "uncertain" | "counting" | "confirmed" | "paused";
+    observed_sec: number;
+    threshold_sec: number;
+    samples: number;
+  } | null;
+  last_rule_check_at?: string | null;
+  zones_configured?: boolean | null;
+  hik_channel_online?: boolean | null;
+  hik_channel?: number;
+  last_frame_at?: string;
+  poll_interval_sec?: number;
+  retry_in_sec?: number;
   id: string;
   name: string;
   url: string;
@@ -384,11 +444,12 @@ export function errorMessage(err: unknown): string {
 }
 
 export function cameraHasFrame(cam: { running: boolean; stream_status?: string }): boolean {
-  if (cam.stream_status) return cam.stream_status === "online" || cam.stream_status === "demo";
+  if (cam.stream_status) return cam.stream_status === "online";
   return cam.running;
 }
 
 export interface AddCameraBody {
+  tenant_id?:string;
   id: string;
   url: string;
   name?: string;

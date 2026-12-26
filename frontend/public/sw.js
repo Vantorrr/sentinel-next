@@ -1,4 +1,4 @@
-const CACHE_NAME = "sentinel-v1";
+const CACHE_NAME = "sentinel-v3";
 const STATIC_ASSETS = [
   "/",
   "/offline",
@@ -18,7 +18,7 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+      Promise.all(keys.filter((k) => k.startsWith("sentinel-v") && k !== CACHE_NAME).map((k) => caches.delete(k)))
     )
   );
   self.clients.claim();
@@ -30,14 +30,14 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
 
   // Skip non-GET and API/WS requests
-  if (request.method !== "GET") return;
+  if (url.origin !== self.location.origin || request.method !== "GET") return;
   if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/ws/") || url.pathname.startsWith("/auth/")) return;
 
   event.respondWith(
     fetch(request)
       .then((response) => {
         // Cache successful responses for static assets
-        if (response.ok && (url.pathname.endsWith(".js") || url.pathname.endsWith(".css") || url.pathname === "/")) {
+        if (response.ok && (url.pathname.endsWith(".js") || url.pathname.endsWith(".css") || (url.pathname === "/" && !url.search))) {
           const clone = response.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
         }

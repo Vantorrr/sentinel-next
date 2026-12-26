@@ -5,7 +5,7 @@ from __future__ import annotations
 import enum
 from datetime import datetime
 
-from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text, func
+from sqlalchemy import JSON, DateTime, Float, ForeignKey, Index, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from sentinel.db.base import Base
@@ -70,6 +70,9 @@ class Visit(Base):
 
 class Alert(Base):
     __tablename__ = "alerts"
+    __table_args__ = (
+        Index("ix_alerts_by_rule", "tenant_id", "remark_code", "created_at"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     tenant_id: Mapped[str] = mapped_column(
@@ -85,7 +88,45 @@ class Alert(Base):
     acknowledged: Mapped[bool] = mapped_column(default=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
 
+    # Freeze rule metadata at detection time, independent of later catalog edits.
+    remark_code: Mapped[str | None] = mapped_column(String(64))
+    chapter: Mapped[str | None] = mapped_column(String(128))
+    source_ref: Mapped[str | None] = mapped_column(String(255))
+    title: Mapped[str | None] = mapped_column(String(255))
+    action: Mapped[str | None] = mapped_column(Text)
+    score_penalty: Mapped[int] = mapped_column(Integer, default=0)
+    zone_id: Mapped[str | None] = mapped_column(String(64))
+    zone_name: Mapped[str | None] = mapped_column(String(255))
+    vlm_verdict: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    snapshot_url: Mapped[str | None] = mapped_column(String(255))
+    snapshot_key: Mapped[str | None] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(24), default="new")
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    acknowledged_by: Mapped[str | None] = mapped_column(String(128))
+    resolved_by: Mapped[str | None] = mapped_column(String(128))
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resolution_note: Mapped[str | None] = mapped_column(Text)
+    escalated_level: Mapped[int] = mapped_column(Integer, default=0)
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    absence_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    absence_seconds: Mapped[int | None] = mapped_column(Integer)
+    # A nullable unique key permits a new episode after a confirmed end.
+    active_key: Mapped[str | None] = mapped_column(String(64), unique=True)
+    source_event_id: Mapped[str | None] = mapped_column(String(64), unique=True)
+
     person: Mapped["Person | None"] = relationship(back_populates="alerts")
+
+
+class AlertReview(Base):
+    __tablename__ = "alert_reviews"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    alert_id: Mapped[int] = mapped_column(ForeignKey("alerts.id", ondelete="CASCADE"), index=True)
+    actor: Mapped[str] = mapped_column(String(128))
+    status: Mapped[str] = mapped_column(String(24))
+    note: Mapped[str | None] = mapped_column(Text)
+    reviewed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class NarrativeSummary(Base):

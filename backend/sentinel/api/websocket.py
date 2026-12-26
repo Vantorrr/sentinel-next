@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 
-from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
 from loguru import logger
 from pydantic import BaseModel
 
-from sentinel.core.auth import TenantContext, require_ws_auth
+from sentinel.core.auth import TenantContext, _active_context, require_ws_auth
 from sentinel.core.events import EventBus, SentinelEvent
 
 router = APIRouter(tags=["websocket"])
@@ -25,6 +26,16 @@ SUPERADMIN_TENANT = "__all__"
 class ConnectionFilter(BaseModel):
     location_ids: list[str] = []
     event_types: list[str] = []
+
+
+def visible_event(tenant: TenantContext, event: SentinelEvent) -> bool:
+    if tenant.role == "superadmin" and tenant.tenant_id == SUPERADMIN_TENANT:
+        return True
+    if not tenant.tenant_id or tenant.tenant_id == SUPERADMIN_TENANT:
+        return False
+    if tenant.user_id == "demo" and event.camera_id != "demo-cam-1":
+        return False
+    return event.tenant_id == tenant.tenant_id
 
 
 @router.websocket("/ws/events")
@@ -48,11 +59,14 @@ async def events_gateway(
                 raw = await websocket.receive_text()
                 data = json.loads(raw)
                 filter_cfg = ConnectionFilter(**data)
-                logger.debug("WS filter updated: {}", data)
             except Exception:
                 break
 
     recv_task = asyncio.create_task(recv_filter())
+    next_check = time.monotonic() + 10
+    recheck = bool(tenant.telegram_role) or (
+        tenant.role == "superadmin" and tenant.user_id != "superadmin"
+    )
 
     try:
         while True:
@@ -65,11 +79,18 @@ async def events_gateway(
                     break
                 continue
 
+            # A revoked personal key may still have an open browser tab.
+            if recheck and time.monotonic() >= next_check:
+                try:
+                    await _active_context(websocket.query_params.get("token", ""))
+                except HTTPException:
+                    await websocket.close(code=4001, reason="Access revoked")
+                    break
+                next_check = time.monotonic() + 10
+
             # Tenant isolation: only send events belonging to this tenant
-            if tenant.tenant_id != SUPERADMIN_TENANT:
-                event_tenant = event.tenant_id
-                if event_tenant and event_tenant != tenant.tenant_id:
-                    continue
+            if not visible_event(tenant, event):
+                continue
 
             if filter_cfg.location_ids and event.location_id not in filter_cfg.location_ids:
                 continue
