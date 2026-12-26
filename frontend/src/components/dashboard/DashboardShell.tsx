@@ -20,6 +20,7 @@ import { MobileTabs, Sidebar, type Tab, nav } from "./Sidebar";
 import { CameraGrid } from "./CameraGrid";
 import { Metrics, ReviewQueue, Remarks, Review, Report } from "./OverviewPanel";
 import { ScoreDetails } from "./ScoreDetails";
+import { DeskChecksPanel } from "./DeskChecksPanel";
 import { Settings } from "./Settings";
 import { EventFeed } from "./EventFeed";
 import { ChatDrawer } from "./ChatDrawer";
@@ -487,6 +488,9 @@ export function DashboardShell() {
                       all={all}
                       superuser={superuser}
                     />
+                    {salon && salon !== "__all__" && (
+                      <DeskChecksPanel key={period} period={period} timezone={timezone} current={day === today} />
+                    )}
                     {!superuser && (
                       <details className="sheet">
                         <summary>Посещения и сводки</summary>

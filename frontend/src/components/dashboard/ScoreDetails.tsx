@@ -58,7 +58,8 @@ export function ScoreDetails({ stats, day, onReview }: Props) {
         )}
         <p className="muted">
           Новые замечания уже влияют на балл. Статусы «В работе» и «Устранено» сохраняют вычет.
-          Ложные и оспоренные замечания исключены.
+          Ложные и оспоренные замечания исключены. Если у одного эпизода отсутствия за стойкой
+          несколько карточек с одинаковым началом отсчёта, баллы снимаются один раз.
         </p>
         {stats.total > 0 && (
           <button type="button" className="link justify-self-start" onClick={onReview}>

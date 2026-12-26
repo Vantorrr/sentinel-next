@@ -29,6 +29,7 @@ from starlette.responses import Response
 
 from sentinel.api.routes.analytics import router as analytics_router
 from sentinel.api.routes.cameras import router as cameras_router
+from sentinel.api.routes.desk_metrics import router as desk_metrics_router
 from sentinel.api.routes.chat import router as chat_router
 from sentinel.api.routes.health import router as health_router
 from sentinel.api.routes.persons import router as persons_router
@@ -377,6 +378,7 @@ app.include_router(auth_router)
 app.include_router(cameras_router, prefix="/api/v1")
 app.include_router(persons_router, prefix="/api/v1")
 app.include_router(analytics_router, prefix="/api/v1")
+app.include_router(desk_metrics_router, prefix="/api/v1")
 app.include_router(chat_router, prefix="/api/v1")
 app.include_router(zones_router, prefix="/api/v1")
 app.include_router(health_router)

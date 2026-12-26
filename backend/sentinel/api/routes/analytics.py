@@ -20,7 +20,7 @@ from sentinel.db.models.tenant import Tenant
 from sentinel.db.queries.analytics import get_latest_summaries, get_occupancy_by_hour, get_visits
 from sentinel.services.analytics.evidence import evidence_cutoff, read_photo
 from sentinel.services.analytics.incidents import review
-from sentinel.services.analytics.redbook_stats import EXCLUDED, Stats, aggregate
+from sentinel.services.analytics.redbook_stats import EXCLUDED, Stats, aggregate, score_rows
 from sentinel.services.analytics.rules import RuleChange, Schedule, effective_rules
 
 router = APIRouter(prefix="/analytics", tags=["analytics"])
@@ -207,14 +207,27 @@ async def redbook_remarks(
     salon_id = _scope(tenant, tenant_id)
     lower, upper = await _period(db, salon_id, start, end)
     totals, _ = await aggregate(db, lower, upper, salon_id)
-    stmt = _alert_query(salon_id).where(
-        Alert.created_at >= lower, Alert.created_at < upper, Alert.remark_code.is_not(None),
-        Alert.status.not_in(EXCLUDED),
-    ).order_by(Alert.created_at.desc(), Alert.id.desc()).limit(100)
+    rows = score_rows(lower, upper, salon_id)
+    stmt = (
+        select(Alert, rows.c.status, rows.c.acknowledged_at).select_from(Alert)
+        .join(rows, rows.c.id == Alert.id)
+        .join(Tenant, Tenant.id == Alert.tenant_id)
+        .where(Tenant.is_active.is_(True), rows.c.status.not_in(EXCLUDED))
+        .order_by(Alert.created_at.desc(), Alert.id.desc()).limit(100)
+    )
     return {
         **totals.to_dict(), "standard": "Красная книга Вай Тай",
-        "remarks": [_serialize(row) for row in await db.scalars(stmt)],
-        "note": "Спорные и ложные срабатывания исключены. Визуальные проверки без штрафа.",
+        "remarks": [
+            {
+                **_serialize(row), "status": decision, "acknowledged_at": reaction,
+                "acknowledged": row.acknowledged or reaction is not None,
+            }
+            for row, decision, reaction in await db.execute(stmt)
+        ],
+        "note": (
+            "Одна серия отсутствия учитывается один раз. Спорные и ложные срабатывания исключены. "
+            "Визуальные проверки без штрафа."
+        ),
     }
 
 

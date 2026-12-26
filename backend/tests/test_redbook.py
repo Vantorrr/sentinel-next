@@ -22,7 +22,7 @@ from sentinel.db.models.camera import CameraRecord
 from sentinel.db.models.person import Alert
 from sentinel.db.models.tenant import Tenant, default_schedule
 from sentinel.services import push
-from sentinel.services.ai.zone_tracker import EMPTY_CODE, DeskTiming
+from sentinel.services.ai.zone_tracker import EMPTY_CODE, DeskTiming, ZoneConfig, ZoneTracker
 from sentinel.services.analytics import incidents, rules
 from sentinel.services.analytics.evidence import attach_photo, evidence_cutoff, purge_expired_files
 from sentinel.services.analytics.rules import RuleChange, Schedule, is_open
@@ -195,6 +195,85 @@ async def test_expired_desk_episode_queues_a_final_edit_at_last_measurement(pilo
     assert expired.ended_at == expired.last_seen_at and expired.active_key is None
     assert expired.absence_seconds == 192
     assert incidents._queue.await_count == (1 if cleanup else 2)
+
+
+@pytest.mark.parametrize("cleanup", [True, False])
+@pytest.mark.parametrize("decision", ["new", "acknowledged", "disputed", "false_positive", "resolved"])
+async def test_same_desk_clock_survives_silence_without_a_second_alert(pilot, monkeypatch, cleanup, decision):
+    # 75 s between confirmations, with only 40 s of observed absence in that gap.
+    start = int(datetime.now(UTC).timestamp() * 1000) - 260_000
+    verify = AsyncMock(return_value={"status": "confirmed"})
+    monkeypatch.setattr(incidents.cfg, "VLM_ENABLED", True)
+    monkeypatch.setattr(incidents, "_verify", verify)
+    await incidents.handle_detection(desk_event(pilot, start, 180, 180), JPEG)
+    row, = (await pilot.client.get(ALERTS, params={"start": "2020-01-01"})).json()
+    item = f"{ALERTS}/{row['id']}"
+    if decision != "new":
+        result = await pilot.client.patch(item, json={"status": decision, "resolution_note": "Сверено"})
+        assert result.status_code == 200
+    if cleanup:
+        await incidents.cleanup_once()
+    incidents._queue.reset_mock()
+    await incidents.handle_detection(desk_event(pilot, start, 255, 220), JPEG.replace(b"frame", b"second"))
+    current, = (await pilot.client.get(ALERTS, params={"start": "2020-01-01"})).json()
+    assert current["id"] == row["id"] and current["status"] == decision
+    assert (await pilot.client.get(current["snapshot_url"])).content == JPEG
+    if decision != "new":
+        assert current["resolution_note"] == "Сверено"
+    if decision in {"resolved", "false_positive"}:
+        assert current["absence_seconds"] == 180
+        incidents._queue.assert_not_awaited()
+    else:
+        assert current["absence_seconds"] == 220 and current["ended_at"] is None
+        if decision == "disputed":
+            incidents._queue.assert_not_awaited()
+        else:
+            incidents._queue.assert_awaited_once()
+    verify.assert_awaited_once()
+    push.deliver.assert_not_awaited()  # Original observation was already stale in this replay.
+    EventBus.get().publish.assert_not_awaited()
+
+
+@pytest.mark.parametrize("cleanup", [False, True])
+async def test_explicit_desk_end_rejects_late_continuations_but_accepts_new_timer(pilot, cleanup):
+    start = int(datetime.now(UTC).timestamp() * 1000) - 490_000
+    await incidents.handle_detection(desk_event(pilot, start, 180, 180), JPEG)
+    if cleanup:
+        await incidents.cleanup_once()
+    final = DeskTiming(start, start + 185000, 185000)
+    await incidents.end_detection(pilot.salon, pilot.camera, "desk", EMPTY_CODE, final=final)
+    await incidents.handle_detection(desk_event(pilot, start, 450, 320), JPEG)
+    old, = (await pilot.client.get(ALERTS, params={"start": "2020-01-01"})).json()
+    assert old["ended_at"] and old["absence_seconds"] == 185
+    await incidents.handle_detection(desk_event(pilot, start + 300000, 180, 180), JPEG)
+    new, original = (await pilot.client.get(ALERTS, params={"start": "2020-01-01"})).json()
+    assert new["id"] != old["id"] and original == old
+    assert new["ended_at"] is None and new["absence_seconds"] == 180
+
+
+async def test_live_desk_reconfirmation_after_repeated_frame_gaps_keeps_one_card(pilot, monkeypatch):
+    start = int(datetime.now(UTC).timestamp() * 1000) - 255_000
+    zone = ZoneConfig("desk", "Стойка", "reception", [(0, 0), (0, 1), (1, 1)], staff_required=True)
+    tracker = ZoneTracker(pilot.camera, "salon", pilot.salon, [zone], poll_interval_sec=5)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(start / 1000 + second, tz)
+
+    monkeypatch.setattr(incidents, "datetime", Clock)
+    for second in range(0, 256, 5):
+        if second == 245:
+            await incidents.cleanup_once()
+        for event in tracker.update(
+            [], {}, timestamp_ms=start + second * 1000, snapshot_gap=second in range(185, 246, 10),
+        ):
+            await incidents.handle_detection(event, JPEG)
+    row, = (await pilot.client.get(ALERTS, params={"start": "2020-01-01"})).json()
+    assert row["absence_seconds"] == 220 and row["ended_at"] is None
+    assert {call.args[1].id for call in incidents._queue.await_args_list} == {row["id"]}
+    push.deliver.assert_awaited_once()
+    EventBus.get().publish.assert_awaited_once()
 
 
 async def test_legacy_and_invalid_durations_are_unknown(pilot):

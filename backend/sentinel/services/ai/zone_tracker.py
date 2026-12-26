@@ -168,10 +168,23 @@ class ZoneTracker:
     def reload_zones(self, zones: list[ZoneConfig]) -> None:
         self._zones = {z.id: z for z in zones}
         self._desks = [z for z in zones if z.zone_type == "staff_desk"]
+        self._counter = [z for z in zones if z.zone_type == "guest_desk"]
         self._guard_desk = self._sparse and bool(self._desks) and any(
             z.zone_type == "reception" and z.staff_required for z in zones
         )
         self.reset()
+
+    @property
+    def calibrated_counter(self) -> bool:
+        # A single pair of polygons identifies two sides of the same counter.
+        return self._guard_desk and len(self._desks) == len(self._counter) == 1
+
+    def desk_check_result(self, timestamp_ms: int) -> tuple[str, bool] | None:
+        if self._desk_checks:
+            stamp, state, gap = self._desk_checks[-1]
+            if round(stamp * 1000) == timestamp_ms:
+                return state, gap
+        return None
 
     def _at_desk(self, track: Any) -> bool:
         return any(_point_in_polygon(track.cx, track.cy, z.polygon) for z in self._desks)
@@ -303,7 +316,7 @@ class ZoneTracker:
     def update(
         self, tracks: list[Any], known_identities: dict[str, dict[str, Any]],
         *, timestamp_ms: int | None = None, policy: dict | None = None, frame_width: int = 1920,
-        snapshot_gap: bool = False, desk_uncertain: bool = False,
+        snapshot_gap: bool = False, desk_uncertain: bool = False, counter_present: bool = False,
     ) -> list[SentinelEvent]:
         now = timestamp_ms / 1000 if timestamp_ms is not None else time.time()
         self.ended = []
@@ -325,9 +338,15 @@ class ZoneTracker:
         guard = self._guard_desk and absence_rule.get("enabled", policy is None)
         roles = {str(t.track_id): self._role(t, known_identities, guard) for t in tracks}
         staff = [t for t in tracks if roles[str(t.track_id)] == "staff"]
+        paired = self.calibrated_counter and (
+            counter_present or any(self._at_desk(t) for t in staff)
+        )
         desk_uncertain = guard and (desk_uncertain or "uncertain" in roles.values())
         distance = PROXIMITY_THRESHOLD_PX * frame_width / 1920
         for zone in self._zones.values():
+            if zone.zone_type == "guest_desk":
+                # This is geometry, not an independent arrival or absence timer.
+                continue
             state = self._zone_states[zone.id]
             inside = [t for t in tracks if _point_in_polygon(t.cx, t.cy, zone.polygon)]
             if not self._sparse:
@@ -404,6 +423,10 @@ class ZoneTracker:
             waiting = [
                 t for t in guests if rule.get("enabled", policy is None)
                 and not any(_distance(t.cx, t.cy, s.cx, s.cy) < distance for s in staff)
+                # The wide counter separates the two people by more than the
+                # proximity threshold. A separate guest at the door still waits.
+                and not (paired and zone.zone_type in {"entrance", "reception"}
+                         and _point_in_polygon(t.cx, t.cy, self._counter[0].polygon))
             ]
             if waiting:
                 # Match the previous position instead of carrying the timer

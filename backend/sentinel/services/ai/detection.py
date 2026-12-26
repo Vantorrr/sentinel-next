@@ -11,6 +11,7 @@ import asyncio
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -25,6 +26,9 @@ RELEVANT_CLASSES = {0: "person"}
 # A weak candidate can veto an absence, never establish a person's role.
 DESK_CANDIDATE_CONFIDENCE = 0.15
 DESK_IMAGE_SIZE = 640
+COUNTER_WEIGHTS = Path("/opt/sentinel/yolo11s.pt")
+COUNTER_VETO = 0.10
+COUNTER_PRESENT = 0.45
 
 
 @dataclass
@@ -47,6 +51,8 @@ class DetectionService:
 
     def __init__(self) -> None:
         self._model = None
+        self._counter_model = None
+        self._counter_retry = 0.0
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="yolo")
         self._ready = False
         self._frame_count = 0
@@ -96,9 +102,44 @@ class DetectionService:
             self._executor, self._check_desk, image, polygons,
         )
 
+    async def counter_check(
+        self, image: np.ndarray, polygons: list[list[tuple[int, int]]],
+    ) -> tuple[bool, bool]:
+        """Return a veto of absence and stronger evidence for a counter interaction."""
+        if not self.ready:
+            raise RuntimeError("Detection model unavailable")
+        return await asyncio.get_running_loop().run_in_executor(
+            self._executor, self._check_counter, image, polygons,
+        )
+
+    def _check_counter(
+        self, image: np.ndarray, polygons: list[list[tuple[int, int]]],
+    ) -> tuple[bool, bool]:
+        if time.monotonic() >= self._counter_retry:
+            try:
+                if self._counter_model is None:
+                    from ultralytics import YOLO
+
+                    path = COUNTER_WEIGHTS if COUNTER_WEIGHTS.is_file() else cfg.MODELS_DIR / "yolo11s.pt"
+                    if not path.is_file():
+                        raise FileNotFoundError("Counter weights unavailable")
+                    self._counter_model = YOLO(str(path))
+                    logger.info("Loaded local YOLO11s for calibrated counter checks")
+                score = self._desk_score(image, polygons, counter=True)
+                return score >= COUNTER_VETO, score >= COUNTER_PRESENT
+            except Exception as exc:
+                self._counter_retry = time.monotonic() + 300
+                logger.warning("Falling back to standard desk checks ({})", type(exc).__name__)
+        return self._check_desk(image, polygons), False
+
     def _check_desk(
         self, image: np.ndarray, polygons: list[list[tuple[int, int]]],
     ) -> bool:
+        return self._desk_score(image, polygons, counter=False) >= DESK_CANDIDATE_CONFIDENCE
+
+    def _desk_score(
+        self, image: np.ndarray, polygons: list[list[tuple[int, int]]], *, counter: bool,
+    ) -> float:
         # One padded crop across all desks bounds the work to two extra passes.
         # A figure reclining sideways can be missed entirely in the wide shot.
         contours = [np.asarray(p, dtype=np.int32) for p in polygons]
@@ -113,23 +154,29 @@ class DetectionService:
         pad = round(0.16 * max(w, h))
         left, top = max(0, x - pad), max(0, y - pad)
         crop = image[top:y + h + pad, left:x + w + pad]
+        best = 0.0
         for sideways in (True, False):
             view = np.ascontiguousarray(np.rot90(crop) if sideways else crop)
             candidates = self._run_inference(
-                view, confidence=DESK_CANDIDATE_CONFIDENCE, size=DESK_IMAGE_SIZE,
+                view, confidence=COUNTER_VETO if counter else DESK_CANDIDATE_CONFIDENCE,
+                size=512 if counter else DESK_IMAGE_SIZE, counter=counter,
             )
             for person in candidates:
                 # YOLO centres are continuous box coordinates, not pixel indices.
                 cx, cy = (crop.shape[1] - person.cy, person.cx) if sideways else (person.cx, person.cy)
                 point = (float(left + cx), float(top + cy))
                 if any(cv2.pointPolygonTest(p, point, False) >= 0 for p in contours):
-                    return True
-        return False
+                    best = max(best, person.confidence)
+                    if not counter or best >= COUNTER_PRESENT:
+                        return best
+        return best
 
     def _run_inference(
         self, image: np.ndarray, *, confidence: float | None = None, size: int | None = None,
+        counter: bool = False,
     ) -> list[DetectionResult]:
-        results = self._model(
+        model = self._counter_model if counter else self._model
+        results = model(
             image,
             device=cfg.YOLO_DEVICE,
             conf=cfg.YOLO_CONFIDENCE if confidence is None else confidence,

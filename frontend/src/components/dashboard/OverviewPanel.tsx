@@ -846,8 +846,10 @@ export function Report({
           {!stats.total && (stats.pending_review ? "Пока нет учтённых замечаний" : "Нет замечаний")}
         </div>
         <div className="sheet form">
-          <h2>Точность по правилам</h2>
-          <p className="muted">Доля подтверждённых среди устранённых и ложных срабатываний.</p>
+          <h2>Разбор по правилам</h2>
+          <p className="muted">
+            Доля замечаний со статусом «Устранено» среди устранённых и ложных. Пропущенные события в расчёт не входят.
+          </p>
           {Object.entries(stats.precision).map(([rule, n]) => (
             <div className="row" key={rule}>
               {rule}

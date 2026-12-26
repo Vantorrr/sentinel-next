@@ -129,13 +129,17 @@ class CameraProcessor:
             self._policy = await load_policy(self.tenant_id, self.camera_id)
             self._refresh_after = time.monotonic() + 4
         desk_uncertain = False
+        counter_present = False
         if self.reader.config.snapshots:
             if self.reader.state.status != "online":
                 tracker.pause()
                 return
             polygons = tracker.desk_check_polygons(tracks, known, self._policy)
             if polygons:
-                desk_uncertain = await self.detection.desk_person_possible(frame.image, polygons)
+                if tracker.calibrated_counter:
+                    desk_uncertain, counter_present = await self.detection.counter_check(frame.image, polygons)
+                else:
+                    desk_uncertain = await self.detection.desk_person_possible(frame.image, polygons)
                 if self.reader.state.status != "online":
                     tracker.pause()
                     return
@@ -145,10 +149,18 @@ class CameraProcessor:
         events = tracker.update(
             tracks, known, policy=self._policy, timestamp_ms=frame.timestamp_ms,
             frame_width=frame.image.shape[1], snapshot_gap=frame.snapshot_gap or skipped,
-            desk_uncertain=desk_uncertain,
+            desk_uncertain=desk_uncertain, counter_present=counter_present,
         )
         if self.reader.config.snapshots:
             self._last_snapshot_id = frame.frame_id
+            if tracker.calibrated_counter and (result := tracker.desk_check_result(frame.timestamp_ms)):
+                from sentinel.services.analytics.desk_metrics import record_check
+
+                state, gap = result
+                await record_check(
+                    self.tenant_id, self.camera_id, frame.timestamp_ms, state, gap,
+                    desk_uncertain and state == "uncertain",
+                )
         for zone_id, code in tracker.ended:
             final = tracker.take_final_desk_timing(zone_id) if code == EMPTY_CODE else None
             await end_detection(self.tenant_id, self.camera_id, zone_id, code, final=final)

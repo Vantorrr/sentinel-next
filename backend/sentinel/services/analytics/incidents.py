@@ -173,6 +173,25 @@ def _apply_timing(alert: Alert, timing: DeskTiming) -> None:
     alert.last_seen_at = datetime.fromtimestamp(timing.last_ms / 1000, tz=UTC)
 
 
+def _desk_since(tenant_id: str, camera_id: str, zone_id: str, start: datetime):
+    """Only the latest series at this desk can continue after a period of silence."""
+    return select(Alert).where(
+        Alert.tenant_id == tenant_id, Alert.camera_id == camera_id,
+        Alert.zone_id == (zone_id or None), Alert.remark_code == EMPTY_CODE,
+        Alert.created_at >= start,
+    ).order_by(Alert.created_at.desc(), Alert.id.desc()).limit(1)
+
+
+def _expired_desk(alert: Alert, start: datetime) -> bool:
+    # Expiry freezes at the final positive sample. A confirmed end has a
+    # separate timestamp and must never be treated as a loss of connectivity.
+    return (
+        alert.absence_started_at == start and alert.active_key is None
+        and alert.ended_at is not None and alert.ended_at == alert.last_seen_at
+        and alert.status not in {"resolved", "false_positive"}
+    )
+
+
 async def _expire(db: AsyncSession, alert: Alert) -> None:
     """Freeze at the last confirmed sample, including when the camera drops out."""
     alert.ended_at, alert.active_key = alert.last_seen_at, None
@@ -186,6 +205,7 @@ async def _record(
 ) -> None:
     observed = datetime.fromtimestamp(event.timestamp_ms / 1000, tz=UTC)
     timing = _desk_timing(event) if publish and code == EMPTY_CODE else None
+    start = datetime.fromtimestamp(timing.started_ms / 1000, UTC) if timing else None
     now = datetime.now(UTC)
     if observed > now + timedelta(seconds=10):
         return
@@ -198,8 +218,14 @@ async def _record(
     # holding a row lock. Re-check the current policy when committing below.
     if cfg.VLM_ENABLED and code in TIMERS.values() and jpeg:
         async with AsyncSessionLocal() as db:
-            prior = await db.scalar(select(Alert.last_seen_at).where(Alert.active_key == key))
-        if not prior or observed - prior > STALE:
+            if start is not None:
+                # The desk clock survives skipped frames longer than the SQL freshness window.
+                prior = await db.scalar(_desk_since(event.tenant_id, event.camera_id, zone_id, start))
+                needs_verification = prior is None
+            else:
+                seen = await db.scalar(select(Alert.last_seen_at).where(Alert.active_key == key))
+                needs_verification = not seen or observed - seen > STALE
+        if needs_verification:
             policy = await load_policy(event.tenant_id, event.camera_id)
             if not policy["open"] or not policy["rules"].get(code, {}).get("enabled"):
                 return
@@ -227,10 +253,27 @@ async def _record(
         if active and active.last_seen_at:
             if observed <= active.last_seen_at:
                 return
-            if observed - active.last_seen_at > STALE:
+            same_clock = start is not None and active.absence_started_at == start
+            if same_clock and active.status in {"resolved", "false_positive"}:
+                return
+            if not same_clock and observed - active.last_seen_at > STALE:
+                if start is not None and start <= active.last_seen_at:
+                    return
                 await _expire(db, active)
                 await db.flush()
                 active = None
+
+        if not active and start is not None:
+            # cleanup_once may have released the active key. Match the exact
+            # millisecond clock before inserting, under the same tenant lock.
+            previous = await db.scalar(
+                _desk_since(event.tenant_id, event.camera_id, zone_id, start).with_for_update()
+            )
+            if previous:
+                if (not _expired_desk(previous, start) or observed <= previous.last_seen_at
+                        or now - observed > STALE):
+                    return
+                active = previous
 
         if active:
             alert = active
@@ -240,6 +283,7 @@ async def _record(
                         or timing.seconds < (alert.absence_seconds or 0)):
                     return
                 _apply_timing(alert, timing)
+                alert.active_key, alert.ended_at = key, None
             else:
                 alert.last_seen_at = observed
         else:
@@ -312,6 +356,11 @@ async def end_detection(
     key = _key(tenant_id, camera_id, zone_id, remark_code)
     async with AsyncSessionLocal() as db, db.begin():
         alert = await db.scalar(select(Alert).where(Alert.active_key == key).with_for_update())
+        if not alert and final and remark_code == EMPTY_CODE:
+            start = datetime.fromtimestamp(final.started_ms / 1000, UTC)
+            alert = await db.scalar(_desk_since(tenant_id, camera_id, zone_id, start).with_for_update())
+            if alert and not _expired_desk(alert, start):
+                return
         if alert:
             if final and alert.absence_started_at is not None:
                 if final.started_ms != round(alert.absence_started_at.timestamp() * 1000):
@@ -321,6 +370,9 @@ async def end_detection(
                     _apply_timing(alert, final)
             alert.active_key = None
             alert.ended_at = datetime.now(UTC)
+            if alert.absence_started_at and alert.ended_at == alert.last_seen_at:
+                # Reserve exact equality for _expire, including with a coarse clock.
+                alert.ended_at += timedelta(microseconds=1)
             await _queue(db, alert)
     await _cache_episode(key, None)
 
@@ -340,9 +392,12 @@ async def cleanup_once() -> None:
 
 
 async def cleanup_loop() -> None:
+    from sentinel.services.analytics.desk_metrics import purge_old_checks
+
     while True:
         try:
             await cleanup_once()
+            await purge_old_checks()
         except Exception as exc:
             logger.error("Incident cleanup failed: {}", type(exc).__name__)
         await asyncio.sleep(60)

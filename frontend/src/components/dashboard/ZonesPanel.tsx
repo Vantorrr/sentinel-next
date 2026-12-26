@@ -9,6 +9,7 @@ import { usePicture } from "./Picture";
 const types: Record<string, [string, string]> = {
   reception: ["Ресепшен", "#236BE8"],
   staff_desk: ["За стойкой", "#0A9271"],
+  guest_desk: ["Гость у стойки", "#C34D83"],
   entrance: ["Вход", "#9746D0"],
   waiting: ["Ожидание и чай", "#BC6707"],
   service: ["Обслуживание", "#078BAB"],
@@ -27,6 +28,7 @@ const guide = [
   ["entrance", "Путь гостя у двери. Таймер ожидания встречи."],
   ["reception", "Общая зона стойки. Включите «Нужен сотрудник» для контроля отсутствия."],
   ["staff_desk", "Только место администратора на том же кадре. Исключите проход для гостей."],
+  ["guest_desk", "Где гость стоит напротив сотрудника. Только у стойки, без двери и очереди."],
 ] as const;
 function canDiscard(dirty: boolean) {
   return !dirty || window.confirm("В зоне остались несохранённые изменения. Сбросить черновик и продолжить?");
@@ -377,7 +379,7 @@ function Editor({
           <p className="muted">
             Отметьте только то, что видно на этой камере. Вход и стойку можно настроить на разных камерах.
           </p>
-          <div className="grid gap-2 md:grid-cols-3">
+          <div className="grid gap-2 md:grid-cols-2 2xl:grid-cols-4">
             {guide.map(([type, hint]) => {
               const matches = zones.filter((z) => z.zone_type === type);
               const active = matches.find((z) => z.is_active && (type !== "reception" || z.staff_required));
@@ -742,7 +744,13 @@ function Editor({
                   />
                 </label>
               )}
-              {selected.zone_type === "staff_desk" ? (
+              {selected.zone_type === "guest_desk" ? (
+                <p className="muted text-sm">
+                  Отметьте место гостя перед стойкой внутри зоны входа. Когда ИИ видит людей по обе
+                  стороны стойки, он останавливает таймер ожидания для этого гостя. Нужна одна зона
+                  «За стойкой» и одна зона «Гость у стойки» на одной камере.
+                </p>
+              ) : selected.zone_type === "staff_desk" ? (
                 <p className="muted text-sm">
                   Если лицо не распознано, система считает человека за стойкой сотрудником. Гостевой проход
                   должен оставаться за пределами этой зоны.

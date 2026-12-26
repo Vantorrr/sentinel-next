@@ -23,7 +23,12 @@ COPY backend/sentinel ./sentinel
 RUN pip install --upgrade pip hatchling \
     && pip install .
 
-# Don't pre-download YOLO in image build — slows Railway and burns RAM at boot
+# The optional counter check must not fetch weights while processing guests.
+# Keep it outside /app/data (mounted volume), and load only on calibrated cameras.
+RUN mkdir -p /opt/sentinel && curl -fsSL --retry 3 --max-time 120 \
+    https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo11s.pt \
+    -o /opt/sentinel/yolo11s.pt && \
+    echo "85a76fe86dd8afe384648546b56a7a78580c7cb7b404fc595f97969322d502d5  /opt/sentinel/yolo11s.pt" | sha256sum -c -
 RUN mkdir -p /app/data/models /app/data/snapshots /app/logs
 
 COPY backend/docker-entrypoint.sh /docker-entrypoint.sh
