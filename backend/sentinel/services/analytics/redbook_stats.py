@@ -58,6 +58,7 @@ class Stats:
             precision[code] = round(reviews["resolved"] / n, 4) if n else None
         return {
             **self.totals.to_dict(),
+            "pending_review": sum(counts["disputed"] for counts in self.reviews.values()),
             "precision": precision,
             "chapters": dict(self.chapters.most_common()),
             "daily": [{"date": date, **self.daily[date].to_dict()} for date in sorted(self.daily)],

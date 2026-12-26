@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -27,6 +28,7 @@ from sentinel.services.llm.redbook import remark_guest_unattended, remark_staff_
 PROXIMITY_THRESHOLD_PX = 150
 RECONFIRM_SECONDS = 12  # refresh the open incident, never publish duplicate user alerts
 MAX_RECEPTION_GAP_SECONDS = 30
+ACTIVITY_WINDOW = 15 * 60
 GUEST_CODE = "RB-CH3-UNATTENDED"
 EMPTY_CODE = "RB-CH11-RECEPTION-EMPTY"
 GUEST_ZONES = {"entrance", "reception", "waiting"}
@@ -152,6 +154,8 @@ class ZoneTracker:
         self.location_id = location_id
         self.tenant_id = tenant_id
         self._sparse = poll_interval_sec is not None
+        # One non-identifying observation per accepted snapshot, even with multiple zones.
+        self._desk_checks: deque[tuple[float, str, bool]] = deque(maxlen=ACTIVITY_WINDOW)
         self._max_gap = min(45, max(8, (poll_interval_sec or 1) * 2.5))
         self.ended: list[tuple[str, str]] = []
         self.arrivals: list[SentinelEvent] = []
@@ -208,7 +212,9 @@ class ZoneTracker:
                 return []
         return [desk.polygon for desk in self._desks]
 
-    def reset(self) -> None:
+    def reset(self, *, preserve_checks: bool = False) -> None:
+        if not preserve_checks:
+            self._desk_checks.clear()
         self._last: float | None = None
         self._confirmed_desks: dict[str, DeskTiming] = {}
         self.last_timer_check: float | None = None
@@ -224,9 +230,26 @@ class ZoneTracker:
     def pause(self) -> None:
         """Break all observations on an outage, retaining only the configured threshold."""
         previous = self.reception_timer()
-        self.reset()
+        self.reset(preserve_checks=True)
         if previous:
             self._reception_timers.append(dict(previous, state="paused", observed_sec=0, samples=0))
+
+    def reception_activity(self, now: float) -> dict[str, int] | None:
+        """Historical frame counts only. No inference about unobserved time."""
+        counts: Counter[str] = Counter()
+        for stamp, state, gap in reversed(self._desk_checks):
+            if stamp <= now - ACTIVITY_WINDOW:
+                break
+            if stamp <= now:
+                counts[state] += 1
+                counts["pauses"] += int(gap)
+        if not counts:
+            return None
+        return {
+            "window_minutes": ACTIVITY_WINDOW // 60,
+            "occupied": counts["occupied"], "uncertain": counts["uncertain"],
+            "not_seen": counts["counting"] + counts["confirmed"], "pauses": counts["pauses"],
+        }
 
     def reception_timer(self) -> dict[str, Any] | None:
         """Return the most advanced enabled reception check, without zone details."""
@@ -245,16 +268,26 @@ class ZoneTracker:
                 self.reset()
             return
         if delta > MAX_RECEPTION_GAP_SECONDS:
-            self.reset()
+            self.reset(preserve_checks=True)
             return
         large_gap = delta > self._max_gap
         if not (large_gap or snapshot_gap):
             return
         for zid, zone in self._zones.items():
-            absence = self._zone_states[zid].absence
+            state = self._zone_states[zid]
+            absence = state.absence
             if large_gap:
                 # Guest identity, waiting and arrival cannot bridge a long gap.
                 self._zone_states[zid] = ZoneState()
+            elif zone.zone_type in GUEST_ZONES:
+                # A dropped snapshot breaks a run of confirmations even when
+                # the next capture arrives within the ordinary polling window.
+                state.waiting.skip_interval(delta)
+                state.waiting.misses = 0
+                state.guest_frames = state.empty_frames = 0
+                if state.arrival is not None:
+                    # Preserve the entry without charging the gap to dwell time.
+                    state.arrival += delta
             if zone.zone_type == "reception" and zone.staff_required:
                 absence.skip_interval(delta)
                 self._zone_states[zid].absence = absence
@@ -405,6 +438,17 @@ class ZoneTracker:
                     event.track_id = str(waiting[0].track_id)
                 event.person_id = known_identities.get(str(waiting[0].track_id), {}).get("person_id")
                 events.append(event)
+        if self._sparse:
+            timer = self.reception_timer()
+            if not timer:
+                self._desk_checks.clear()
+            elif not self._desk_checks or now > self._desk_checks[-1][0]:
+                gap = bool(self._desk_checks) and (
+                    snapshot_gap or now - self._desk_checks[-1][0] > min(self._max_gap, MAX_RECEPTION_GAP_SECONDS)
+                )
+                self._desk_checks.append((now, timer["state"], gap))
+                while self._desk_checks[0][0] <= now - ACTIVITY_WINDOW:
+                    self._desk_checks.popleft()
         return events
 
     def _arrival(

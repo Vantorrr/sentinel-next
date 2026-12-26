@@ -23,6 +23,7 @@ from sentinel.services.notifications.cards import (
     LABELS, caption, controls, desk_seconds, elapsed, safe, utc,
 )
 from sentinel.services.notifications.client import TelegramAPI, TelegramError
+from sentinel.services.notifications.links import authorized_targets
 
 cfg = get_settings()
 MANAGER_AT = 4 * 60
@@ -47,7 +48,7 @@ def level_due(alert: Alert, now: datetime) -> int | None:
 
 
 async def recipients(db: AsyncSession, tenant_id: str | None, roles: list[str]):
-    targets = select(Target).where(
+    targets = authorized_targets().where(
         or_(Target.tenant_id == tenant_id, Target.tenant_id.is_(None)),
         Target.role.in_(roles),
     ).order_by(Target.tenant_id.nulls_last(), Target.id)
@@ -174,7 +175,7 @@ async def camera_health(
 
 
 async def _deliver(db: AsyncSession, api: TelegramAPI, job: Job, now: datetime) -> bool:
-    target = await db.get(Target, job.target_id) if job.target_id else None
+    target = await db.scalar(authorized_targets().where(Target.id == job.target_id)) if job.target_id else None
     if not target or target.tenant_id not in {job.tenant_id, None}:
         return False
     tenant = await db.get(Tenant, job.tenant_id) if job.tenant_id else None
@@ -258,6 +259,7 @@ async def deliver_one(api: TelegramAPI) -> bool:
         if not job:
             return False
         job.attempts += 1
+        first_send = job.message_id is None and job.sent_at is None
         try:
             async with asyncio.timeout(15):
                 sent = await _deliver(db, api, job, now)
@@ -269,4 +271,6 @@ async def deliver_one(api: TelegramAPI) -> bool:
             job.status = "sent" if sent else "cancelled"
             if sent:
                 job.sent_at, job.last_error = datetime.now(UTC), None
+                if first_send:
+                    job.first_sent_at = job.sent_at
         return True

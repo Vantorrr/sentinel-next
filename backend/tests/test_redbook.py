@@ -377,4 +377,14 @@ async def test_catalog_references_and_waiting_exception(pilot):
     assert row["status"] == "disputed" and "3.1" in row["source_ref"]
     push.deliver.assert_not_awaited()
     incidents._queue.assert_not_awaited()
-    assert (await pilot.client.get(BOOK + "/remarks")).json()["score"] == 100
+    stats = (await pilot.client.get(BOOK + "/remarks")).json()
+    assert stats["score"] == 100 and stats["total"] == 0 and stats["pending_review"] == 1
+    pilot.principal.tenant_id = pilot.other
+    assert (await pilot.client.get(BOOK + "/remarks")).json()["pending_review"] == 0
+    pilot.principal.tenant_id = pilot.salon
+    response = await pilot.client.patch(
+        f"{ALERTS}/{row['id']}", json={"status": "false_positive", "resolution_note": "Проверено"},
+    )
+    assert response.status_code == 200
+    stats = (await pilot.client.get(BOOK + "/remarks")).json()
+    assert stats["pending_review"] == 0 and stats["score"] == 100

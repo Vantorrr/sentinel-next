@@ -117,6 +117,7 @@ def _delivery(row: NotificationLog) -> dict:
         "id": row.id, "kind": row.kind, "status": row.status,
         "attempts": row.attempts, "last_error": row.last_error, "created_at": row.created_at,
         "target_id": row.target_id, "alert_id": row.alert_id, "sent_at": row.sent_at,
+        "first_sent_at": row.first_sent_at, "has_photo": row.has_photo,
     }
 
 

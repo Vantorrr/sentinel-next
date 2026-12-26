@@ -58,6 +58,7 @@ function covered(c: Camera) {
 }
 export function Metrics({
   stats,
+  pending,
   trend,
   rows,
   cams,
@@ -65,6 +66,7 @@ export function Metrics({
   historical,
 }: {
   stats?: Stats;
+  pending: number;
   trend: Stats["daily"];
   rows: Remark[];
   cams: Camera[];
@@ -72,7 +74,7 @@ export function Metrics({
   historical: boolean;
 }) {
   const online = cams.filter((x) => x.stream_status === "online").length;
-  const score = stats && (stats.total || (!historical && cams.some(covered))) ? stats.score : null;
+  const score = stats && (stats.total || pending || (!historical && cams.some(covered))) ? stats.score : null;
   const open = rows.filter((x) => x.status === "new" || x.status === "acknowledged").length;
   const response = trend.flatMap((x) => (x.avg_response_seconds == null ? [] : [x.avg_response_seconds]));
   const prev = trend.at(-2)?.score;
@@ -140,6 +142,8 @@ export function Metrics({
         <span>
           {!stats ? (
             "Загрузка…"
+          ) : pending && !stats.total ? (
+            "Учтено за день"
           ) : stats.critical ? (
             <>
               <b className="err">{stats.critical} критич.</b>
@@ -200,6 +204,26 @@ export function Metrics({
   );
 }
 
+export function ReviewQueue({ count, open }: { count: number; open: () => void }) {
+  return (
+    <button
+      type="button"
+      className="flex items-center gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-left text-amber-950 hover:bg-amber-100 md:px-4"
+      onClick={open}
+    >
+      <span className="grid min-h-9 min-w-9 shrink-0 place-items-center rounded-xl bg-amber-100 px-2 text-base font-bold tabular-nums">
+        {count}
+      </span>
+      <span className="min-w-0 grow">
+        <strong className="block text-sm">На проверке</strong>
+        <span className="block text-xs leading-5 text-amber-900">Пока без вычета баллов</span>
+      </span>
+      <span className="hidden text-sm font-semibold md:inline">Посмотреть</span>
+      <ChevronRight className="shrink-0" size={18} aria-hidden />
+    </button>
+  );
+}
+
 function isDeskRemark(item: Remark) {
   return item.remark_code === "RB-CH11-RECEPTION-EMPTY" || item.type === "staff.absent";
 }
@@ -217,6 +241,13 @@ function measuredDesk(item: Remark) {
 
 function isTimer(item: Remark) {
   return isDeskRemark(item) || item.remark_code === "RB-CH3-UNATTENDED" || item.type === "client.unattended";
+}
+
+function reviewTitle(item: Remark, fallback?: string) {
+  if (dismissedDesk(item)) return "Проверка ресепшена";
+  if (item.status === "disputed" && isTimer(item))
+    return isDeskRemark(item) ? "Проверка ресепшена" : "Проверка встречи гостя";
+  return item.title || fallback || "Замечание №" + item.id;
 }
 
 function ReviewStatus({ item }: { item: Remark }) {
@@ -251,7 +282,10 @@ function Episode({ item, zone, compact = false }: { item: Remark; zone: string; 
   const elapsed = measuredDesk(item);
   let seen = last && `Последнее подтверждение в ${last}`;
   let ended = end && (compact ? `С ${end} нет подтверждений ИИ` : `С ${end} ИИ больше не подтверждает нарушение`);
-  if (desk) {
+  if (item.status === "disputed" && !desk) {
+    seen = last && `Последняя отметка ИИ в ${last}`;
+    ended = end && `Наблюдение завершено в ${end}`;
+  } else if (desk) {
     if (last) {
       seen = dismissed
         ? `Последняя отметка ИИ в ${last}`
@@ -316,6 +350,9 @@ type ListProps = {
   full: () => void;
   filter: string;
   setFilter: (v: string) => void;
+  level: string;
+  setLevel: (v: string) => void;
+  paginated: boolean;
   ready: boolean;
 };
 export function Remarks({
@@ -328,17 +365,17 @@ export function Remarks({
   full,
   filter,
   setFilter,
+  level,
+  setLevel,
+  paginated,
   ready,
 }: ListProps) {
-  const [query, search] = useState(""),
-    [level, setLevel] = useState("");
+  const [query, search] = useState("");
   const display = compact
     ? rows.slice(0, 5)
     : rows.filter(
         (x) =>
-          (!filter || filter === x.status) &&
-          (!level || level === x.severity) &&
-          [x.title, x.remark_code, x.zone_name, x.description, salons.find((s) => s.id === x.tenant_id)?.name]
+          [reviewTitle(x), x.title, x.remark_code, x.zone_name, x.description, salons.find((s) => s.id === x.tenant_id)?.name]
             .join(" ")
             .toLowerCase()
             .includes(query.toLowerCase()),
@@ -360,7 +397,7 @@ export function Remarks({
             <Search size={16} />
             <input
               aria-label="Поиск"
-              placeholder="Поиск по замечаниям"
+              placeholder={paginated ? "Поиск на странице" : "Поиск по замечаниям"}
               value={query}
               onChange={(e) => search(e.target.value)}
             />
@@ -413,7 +450,7 @@ export function Remarks({
                     <Picture path={item.snapshot_url} />
                   </span>
                   <div className="remarkText min-w-0 wrap-anywhere">
-                    <strong>{dismissedDesk(item) ? "Проверка ресепшена" : item.title || item.description || item.type}</strong>
+                    <strong>{reviewTitle(item, item.description || item.type)}</strong>
                     <small className="remarkZone">
                       {item.zone_name || cams.find((x) => x.id === item.camera_id)?.name || item.camera_id}
                     </small>
@@ -447,6 +484,10 @@ export function Remarks({
           <ClipboardCheck size={24} />
           {!ready
             ? "Загружаем замечания…"
+            : query && paginated
+              ? "На этой странице совпадений нет"
+            : filter === "disputed" && !query && !level
+              ? "Нет случаев на проверке"
             : filter || query || level
               ? "Нет совпадений"
               : "За этот день замечаний нет"}
@@ -630,7 +671,7 @@ export function Review({
   const dismissed = dismissedDesk(item);
   const question = item.remark_code && timerQuestions[item.remark_code];
   return (
-    <Modal title={dismissed ? "Проверка ресепшена" : item.title || "Замечание №" + item.id} close={close}>
+    <Modal title={reviewTitle(item)} close={close}>
       <div className="reviewMeta row flex-wrap">
         <small>{salon?.name || "Мой салон"}</small>
         <small>
@@ -649,7 +690,17 @@ export function Review({
           <strong>Разбор замечания</strong>
           <ReviewStatus item={item} />
         </div>
-        {(timer || item.escalated_level > 0) && <p className="muted">{escalation(item.escalated_level)}</p>}
+        {item.status === "disputed" ? (
+          <p>
+            Баллы не сняты.{" "}
+            {!item.acknowledged_at && (
+              <>
+                {timer && !isDeskRemark(item) && "Гостя могли встретить раньше. "}
+                Для спорных случаев автоуведомления смене в Telegram отключены.
+              </>
+            )}
+          </p>
+        ) : (timer || item.escalated_level > 0) && <p className="muted">{escalation(item.escalated_level)}</p>}
         {item.acknowledged_at && item.acknowledged_at !== item.resolved_at && (
           <p>Первая реакция в {localTime(item.acknowledged_at, item.created_at, zone)}</p>
         )}
@@ -792,7 +843,7 @@ export function Report({
               <b>{n}</b>
             </div>
           ))}
-          {!stats.total && "Нет замечаний"}
+          {!stats.total && (stats.pending_review ? "Пока нет учтённых замечаний" : "Нет замечаний")}
         </div>
         <div className="sheet form">
           <h2>Точность по правилам</h2>
@@ -812,7 +863,7 @@ export function Report({
             <div className="row" key={x.tenant_id}>
               {x.name}
               <strong>
-                {all.some((c) => c.tenant_id === x.tenant_id && covered(c)) || x.total
+                {all.some((c) => c.tenant_id === x.tenant_id && covered(c)) || x.total || x.pending_review
                   ? x.score + " / 100"
                   : "Нет данных"}
               </strong>

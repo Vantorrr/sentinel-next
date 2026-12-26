@@ -13,12 +13,12 @@ from sentinel.db.base import AsyncSessionLocal
 from sentinel.db.models.notifications import NotificationLog as Job
 from sentinel.db.models.notifications import NotificationTarget as Target
 from sentinel.db.models.person import Alert
-from sentinel.db.models.tenant import Tenant, User
+from sentinel.db.models.tenant import Tenant
 from sentinel.services.analytics.incidents import review
 from sentinel.services.notifications import reports
 from sentinel.services.notifications.cards import ACTIONS, STATUS, safe
 from sentinel.services.notifications.client import TelegramAPI
-from sentinel.services.notifications.links import link, unlink
+from sentinel.services.notifications.links import authorized_targets, link, unlink
 
 COMMANDS = {
     "📊 Статус": "/status",
@@ -57,7 +57,7 @@ WELCOME = (
 )
 HELP = (
     "📕 <b>Sentinel · Вай Тай</b>\n"
-    "/status — состояние камер\n/alerts — открытые замечания\n"
+    "/status — камеры и итоги дня\n/alerts — открытые замечания и эпизоды на проверке\n"
     "/history — история за неделю\n/summary — сводка дня\n"
     "/unlink — отключить этот чат от всех салонов\n\n"
     "Для одного эпизода бот обновляет одну карточку до завершения проверки.\n"
@@ -69,17 +69,11 @@ async def _book_scope(chat_id: str) -> str | None:
     """Authorize each lookup from current bindings, never from chat input."""
     async with AsyncSessionLocal() as db:
         tenants = list(await db.scalars(
-            select(Target.tenant_id)
+            authorized_targets().with_only_columns(Target.tenant_id)
             .join(Tenant, Tenant.id == Target.tenant_id)
-            .outerjoin(User, User.id == Target.user_id)
             .where(
                 Target.chat_id == chat_id, Tenant.is_active.is_(True),
                 Target.role.in_(("admin", "manager", "owner")),
-                Target.user_id.is_(None) | (
-                    (User.tenant_id == Target.tenant_id) & User.is_active.is_(True)
-                    & (User.role == "admin") & User.access_key_hash.is_not(None)
-                    & (User.telegram_role == Target.role)
-                ),
             ).order_by(Target.id)
         ))
     if tenants:
@@ -146,21 +140,28 @@ async def _book_answer(tenant_id: str, chat_id: str, question: str) -> str:
 
 async def _report(chat_id: str, cmd: str) -> list[str]:
     async with AsyncSessionLocal() as db:
-        targets = (await db.scalars(select(Target).where(Target.chat_id == chat_id))).all()
+        targets = (await db.scalars(authorized_targets().where(Target.chat_id == chat_id))).all()
         sections = []
         if not targets:
             return []
         now = datetime.now(UTC)
         if any(t.tenant_id is None and t.role == "owner" for t in targets):
             sections.append(await reports.ranking(db, now))
-        scopes = {t.tenant_id for t in targets if t.tenant_id and (cmd == "/status" or t.role != "support")}
+        service = {t.tenant_id for t in targets if t.tenant_id and t.role in ("admin", "manager", "owner")}
+        scopes = service.copy()
+        if cmd == "/status":
+            scopes.update(t.tenant_id for t in targets if t.tenant_id and t.role == "support")
         global_support = any(t.tenant_id is None and t.role == "support" for t in targets)
         stmt = select(Tenant).where(Tenant.is_active.is_(True))
         if not (global_support and cmd == "/status"):
             stmt = stmt.where(Tenant.id.in_(scopes))
         for tenant in await db.scalars(stmt.order_by(Tenant.name).limit(12)):
             if cmd == "/status":
-                sections.append(reports.camera_status(tenant))
+                if tenant.id in service:
+                    target_ids = [t.id for t in targets if t.tenant_id == tenant.id and t.role != "support"]
+                    sections.append(await reports.service_status(db, tenant, now, target_ids))
+                else:
+                    sections.append(reports.camera_status(tenant, now, show_desk=False))
             elif cmd == "/summary":
                 sections.append(await reports.digest(db, tenant, now, narrative=True))
             else:
@@ -191,7 +192,7 @@ async def message(api: TelegramAPI, msg: dict, username: str) -> None:
 
     async def send(body: str, markup: dict | None) -> None:
         options = {"reply_markup": markup} if markup else {}
-        if cmd == "/book":
+        if cmd in ("/book", "/alerts", "/history"):
             options["link_preview_options"] = {"is_disabled": True}
         await api.call("sendMessage", chat_id=chat_id, text=body, parse_mode="HTML",
                        protect_content=True, **options)
@@ -288,6 +289,7 @@ async def callback(api: TelegramAPI, cb: dict) -> None:
             .join(Tenant, Tenant.id == Alert.tenant_id)
             .where(
                 Alert.id == alert_id, Job.tenant_id == Alert.tenant_id,
+                Job.target_id.in_(authorized_targets().with_only_columns(Target.id).correlate(None)),
                 Target.chat_id == str(chat["id"]), Job.message_id == msg.get("message_id"),
                 Job.message_id.is_not(None), Tenant.is_active.is_(True),
                 Target.role.in_(("admin", "manager", "owner")),

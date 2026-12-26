@@ -49,6 +49,9 @@ type Delivery = {
   attempts: number;
   last_error: string | null;
   created_at: string;
+  first_sent_at?: string | null;
+  sent_at?: string | null;
+  has_photo?: boolean;
   alert_id: number | null;
 };
 const kinds: Record<string, string> = {
@@ -87,6 +90,17 @@ function useSecondsLeft(deadline: number) {
 }
 
 function deliveryLabel(row: Delivery) {
+  if (row.alert_id && (row.first_sent_at || row.sent_at)) {
+    if (row.status === "failed") {
+      return row.last_error === "Telegram 403"
+        ? "Ошибка обновления · проверьте доступ бота к чату"
+        : "Ошибка обновления карточки";
+    }
+    if (row.status === "pending") {
+      return row.attempts ? "Обновление в очереди · повторная попытка" : "Обновление в очереди";
+    }
+    if (row.status === "cancelled") return "Обновление отменено";
+  }
   if (row.status === "failed" && row.last_error === "Telegram 403") {
     return "Ошибка · проверьте доступ бота к чату";
   }
@@ -256,9 +270,35 @@ function InviteLinks({ invite, personal, close }: { invite: Invite; personal: bo
   );
 }
 
+function DeliveryTime({ label, stamp }: { label: string; stamp: string }) {
+  return (
+    <div className="flex flex-wrap justify-between gap-x-3">
+      <span className="muted">{label}</span>
+      <time dateTime={stamp} className="whitespace-nowrap tabular-nums">
+        {new Date(stamp).toLocaleString("ru", {
+          month: "short",
+          day: "numeric",
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        })}
+      </time>
+    </div>
+  );
+}
+
 function Journal({ logs, targets }: { logs: Delivery[]; targets: Target[] }) {
   const [limit, setLimit] = useState(8);
   const labels = new Map(targets.map((t) => [t.id, t.label]));
+  const chats = new Map<string, Set<Role>>();
+  for (const { role, tenant_id, chat_id } of targets) {
+    if (!tenant_id || role === "support") continue;
+    const key = tenant_id + ":" + chat_id;
+    const assigned = chats.get(key) ?? new Set<Role>();
+    assigned.add(role);
+    chats.set(key, assigned);
+  }
+  const sharedChat = [...chats.values()].some((assigned) => assigned.size > 1);
   return (
     <section className="sheet telegramSheet">
       <div className="row mb-3 flex-wrap">
@@ -270,6 +310,12 @@ function Journal({ logs, targets }: { logs: Delivery[]; targets: Target[] }) {
           Статус «Принято Telegram» подтверждает отправку. Прочтение сообщения не отслеживается.
         </p>
       )}
+      {sharedChat && (
+        <p className="mb-2 rounded-xl bg-blue-50 px-3 py-2 text-sm text-blue-900">
+          В одном чате подключено несколько ролей салона. При эскалации бот обновляет ту же
+          карточку без повторного уведомления.
+        </p>
+      )}
       {!logs.length && (
         <p className="muted text-sm">
           Здесь появятся результаты отправки замечаний, сводок и технических сообщений.
@@ -277,25 +323,41 @@ function Journal({ logs, targets }: { logs: Delivery[]; targets: Target[] }) {
       )}
       <ul className="divide-y divide-slate-100 text-sm">
         {logs.slice(0, limit).map((log) => (
-          <li key={log.id} className="flex flex-wrap items-center gap-2 py-3 sm:gap-4">
-            <time className="text-xs tabular-nums text-slate-500">
-              {new Date(log.created_at).toLocaleString("ru", {
-                month: "short",
-                day: "numeric",
-                hour: "2-digit",
-                minute: "2-digit",
-              })}
-            </time>
-            <div className="min-w-0 flex-1">
+          <li key={log.id} className="grid items-center gap-2 py-3 md:grid-cols-[1fr_1.4fr_1fr] md:gap-4">
+            <div className="min-w-0">
               <div className="font-medium">
-                {kinds[log.kind] || log.kind}
-                {log.alert_id ? " №" + log.alert_id : ""}
+                {log.alert_id ? (
+                  <a
+                    className="link inline-flex items-center gap-1"
+                    href={`/?incident=${log.alert_id}`}
+                  >
+                    {kinds[log.kind] || log.kind} №{log.alert_id}
+                    <ArrowUpRight size={15} aria-hidden />
+                  </a>
+                ) : (
+                  kinds[log.kind] || log.kind
+                )}
               </div>
               <div className="muted text-xs">
                 {log.target_id ? labels.get(log.target_id) || "Сетевой чат" : "Получатель отключён"}
+                {log.has_photo && " · С фото"}
               </div>
             </div>
-            <div className="w-full text-left sm:w-auto sm:max-w-56 sm:text-right">
+            <div className="space-y-1 text-xs">
+              {log.first_sent_at ? (
+                <>
+                  <DeliveryTime label="Отправлено" stamp={log.first_sent_at} />
+                  {log.sent_at && Date.parse(log.sent_at) > Date.parse(log.first_sent_at) && (
+                    <DeliveryTime label="Обновлено" stamp={log.sent_at} />
+                  )}
+                </>
+              ) : log.sent_at ? (
+                <DeliveryTime label="Последняя успешная операция" stamp={log.sent_at} />
+              ) : (
+                <DeliveryTime label="Создано" stamp={log.created_at} />
+              )}
+            </div>
+            <div className="text-left md:text-right">
               <div
                 className={
                   log.status === "failed"

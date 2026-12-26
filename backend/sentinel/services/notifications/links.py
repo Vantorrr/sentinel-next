@@ -5,9 +5,10 @@ import json
 import re
 import secrets
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import Select, delete, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from sentinel.core.events import EventBus
 from sentinel.db.models.notifications import NotificationTarget as Target
@@ -15,6 +16,26 @@ from sentinel.db.models.tenant import Tenant, User
 from sentinel.services.notifications.cards import LABELS, safe
 
 INVITE_TTL = 600
+
+
+def authorized_targets() -> Select[tuple[Target]]:
+    """Recheck personal access, including extra service roles assigned to the same chat."""
+    primary = aliased(Target)
+    services = ("admin", "manager", "owner")
+    shared = (
+        Target.role.in_(services) & User.telegram_role.in_(services)
+        & select(primary.id).where(
+            primary.user_id == Target.user_id, primary.tenant_id == Target.tenant_id,
+            primary.chat_id == Target.chat_id, primary.role == User.telegram_role,
+        ).correlate(Target, User).exists()
+    )
+    return select(Target).outerjoin(User, User.id == Target.user_id).where(
+        Target.user_id.is_(None) | (
+            (User.tenant_id == Target.tenant_id) & User.is_active.is_(True)
+            & (User.role == "admin") & User.access_key_hash.is_not(None)
+            & ((User.telegram_role == Target.role) | shared)
+        )
+    )
 
 
 def invite_id(token: str) -> str:

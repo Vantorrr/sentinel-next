@@ -18,7 +18,7 @@ import { useSentinelStore } from "@/lib/store";
 
 import { MobileTabs, Sidebar, type Tab, nav } from "./Sidebar";
 import { CameraGrid } from "./CameraGrid";
-import { Metrics, Remarks, Review, Report } from "./OverviewPanel";
+import { Metrics, ReviewQueue, Remarks, Review, Report } from "./OverviewPanel";
 import { ScoreDetails } from "./ScoreDetails";
 import { Settings } from "./Settings";
 import { EventFeed } from "./EventFeed";
@@ -31,6 +31,8 @@ import { SalonSetup } from "../admin/SalonSetup";
 import { ErrorBoundary } from "../ErrorBoundary";
 import { AnalyticsPanel } from "./AnalyticsPanel";
 export type { Tab } from "./Sidebar";
+
+const PAGE_SIZE = 100;
 
 export function DashboardShell() {
   const superuser = authApi.isSuperadmin();
@@ -69,8 +71,13 @@ export function DashboardShell() {
     today = dayString(timezone),
     day = date || today;
   const [data, setData] = useState<{
-    key: string;
+    period: string;
+    pageQuery: string;
     rows: Remark[];
+    detail?: Remark;
+    unread: number;
+    pending: number;
+    hasNext: boolean;
     stats: Stats;
     trend: Stats["daily"];
     cameras: Camera[];
@@ -79,8 +86,9 @@ export function DashboardShell() {
   const [picked, pick] = useState<Remark | null>(null),
     [error, setError] = useState(""),
     [rev, refresh] = useState(0);
-  const [limit, setLimit] = useState(100),
-    [filter, setFilter] = useState("");
+  const [offset, setOffset] = useState(0),
+    [filter, setFilter] = useState(""),
+    [level, setLevel] = useState("");
   const auto = useRef(false),
     main = useRef<HTMLElement>(null),
     content = useRef<HTMLDivElement>(null);
@@ -111,7 +119,11 @@ export function DashboardShell() {
     }).toString() +
     "&" +
     scope;
-  const key = period + "-" + limit;
+  const pageQuery = new URLSearchParams({
+    ...(filter && { status: filter }),
+    ...(level && { severity: level }),
+    ...(offset && { offset: String(offset) }),
+  }).toString();
   const reload = useCallback(() => refresh((x) => x + 1), []);
   function top() {
     main.current?.scrollTo(0, 0);
@@ -121,7 +133,7 @@ export function DashboardShell() {
     setMobile(false);
     setChat(true);
   }
-  const go = (id: Tab) => {
+  const go = (id: Tab, status = "") => {
     if (id !== "admin" && new URLSearchParams(location.search).has("admin"))
       history.replaceState(null, "", "/");
     if (id !== "zones") setInitialCamera("");
@@ -131,7 +143,9 @@ export function DashboardShell() {
     }
     setTab(id);
     setMobile(false);
-    setFilter("");
+    setFilter(status);
+    setLevel("");
+    setOffset(0);
     top();
   };
   function choose(id: string) {
@@ -143,7 +157,7 @@ export function DashboardShell() {
     setDate("");
     setPlan(defaultPlan);
     pick(null);
-    setLimit(100);
+    setOffset(0);
   }
   function startSetup(id: string) {
     choose(id);
@@ -200,9 +214,12 @@ export function DashboardShell() {
       if (busy || document.hidden) return;
       busy = true;
       try {
-        const [cameras, rows, stats, trend] = await Promise.all([
+        // Keep the overview and bell independent of the current status filter.
+        const alerts = "/analytics/alerts?" + period + "&limit=" + (PAGE_SIZE + 1);
+        const [cameras, recent, page, stats, trend] = await Promise.all([
           camerasApi.list(),
-          req<Remark[]>("/analytics/alerts?" + period + "&limit=" + limit),
+          req<Remark[]>(alerts),
+          pageQuery ? req<Remark[]>(alerts + "&" + pageQuery) : null,
           req<Stats>("/analytics/redbook/remarks?" + period),
           req<Stats>(
             "/analytics/redbook/remarks?" +
@@ -214,8 +231,23 @@ export function DashboardShell() {
               scope,
           ),
         ]);
+        if (!alive) return;
+        const list = page ?? recent;
+        const detail = picked
+          ? list.find((x) => x.id === picked.id) ?? recent.find((x) => x.id === picked.id) ??
+            await req<Remark>("/analytics/alerts/" + picked.id)
+          : undefined;
         if (alive) {
-          setData({ key, rows, stats, trend: trend.daily, cameras });
+          if (offset > 0 && !list.length) {
+            setOffset(offset - PAGE_SIZE);
+            return;
+          }
+          setData({
+            period, pageQuery, rows: list.slice(0, PAGE_SIZE), detail,
+            unread: recent.filter((x) => x.status === "new").length,
+            pending: stats.pending_review ?? recent.filter((x) => x.status === "disputed").length,
+            hasNext: list.length > PAGE_SIZE, stats, trend: trend.daily, cameras,
+          });
           useSentinelStore.getState().setCameras(cameras);
           setError("");
         }
@@ -233,7 +265,7 @@ export function DashboardShell() {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", load);
     };
-  }, [key, period, scope, day, timezone, limit, tab, rev, lastEvent, setup, picked]);
+  }, [period, scope, day, timezone, pageQuery, offset, tab, rev, lastEvent, setup, picked]);
   useEffect(() => {
     if (!auto.current) {
       auto.current = true;
@@ -244,13 +276,15 @@ export function DashboardShell() {
           .catch(() => toast.error("Замечание недоступно"));
     }
   }, []);
-  const loaded = data?.key === key ? data : null;
-  const rows = loaded?.rows || [];
+  const loaded = data?.period === period ? data : null;
+  const pageReady = loaded?.pageQuery === pageQuery;
+  const rows = pageReady ? loaded.rows : [];
   const all = loaded?.cameras || [],
     cams = all.filter((c) => !salon || c.tenant_id === salon);
   const stats = loaded?.stats;
   const trend = loaded?.trend;
-  const unread = rows.filter((x) => x.status === "new").length;
+  const unread = loaded?.unread ?? 0;
+  const pending = loaded?.pending ?? 0;
   const canEdit = authApi.getUser()?.role !== "viewer";
 
   async function review(status: Status, note: string) {
@@ -263,10 +297,8 @@ export function DashboardShell() {
     pick(null);
     toast.success("Статус обновлён");
   }
-  const openNew = () => {
-    go("alerts");
-    setFilter("new");
-  };
+  const openQueue = () => go("alerts", "disputed");
+  const pendingOnly = !unread && pending > 0;
   const showDate = ["overview", "alerts", "analytics"].includes(tab);
   return (
     <div className="desk">
@@ -326,14 +358,19 @@ export function DashboardShell() {
                     }}
                     onChange={(e) => {
                       top();
+                      setOffset(0);
                       setDate(e.target.value === today ? "" : e.target.value);
                     }}
                   />
                 </label>
               )}
-              <button className="notify" aria-label="Новые замечания" onClick={openNew}>
+              <button
+                className="notify"
+                aria-label={pendingOnly ? "На проверке" : "Новые замечания"}
+                onClick={pendingOnly ? openQueue : () => go("alerts", "new")}
+              >
                 <Bell size={20} />
-                {unread > 0 && <i />}
+                {(unread > 0 || pending > 0) && <i />}
               </button>
               <button className="mobileAsk" aria-label="AI-ассистент" onClick={openChat}>
                 <Sparkles size={21} />
@@ -374,12 +411,16 @@ export function DashboardShell() {
                 {tab === "overview" && (
                   <Metrics
                     stats={stats}
+                    pending={pending}
                     trend={trend || []}
                     rows={rows}
                     cams={cams}
                     go={go}
                     historical={day !== today}
                   />
+                )}
+                {pending > 0 && ["overview", "book", "analytics"].includes(tab) && (
+                  <ReviewQueue count={pending} open={openQueue} />
                 )}
                 {["overview", "cameras"].includes(tab) && (
                   <CameraGrid
@@ -410,13 +451,30 @@ export function DashboardShell() {
                       select={pick}
                       full={() => go("alerts")}
                       filter={filter}
-                      setFilter={setFilter}
-                      ready={!!stats}
+                      setFilter={(status) => {
+                        setFilter(status);
+                        setOffset(0);
+                      }}
+                      level={level}
+                      setLevel={(severity) => {
+                        setLevel(severity);
+                        setOffset(0);
+                      }}
+                      ready={pageReady}
+                      paginated={offset > 0 || !!loaded?.hasNext}
                     />
-                    {tab === "alerts" && rows.length === limit && limit < 500 && (
-                      <button className="outlineBtn" onClick={() => setLimit(limit + 100)}>
-                        Показать ещё
-                      </button>
+                    {tab === "alerts" && pageReady && (offset > 0 || loaded.hasNext) && (
+                      <nav className="row" aria-label="Страницы замечаний">
+                        <button className="outlineBtn" disabled={!offset} onClick={() => {
+                          top();
+                          setOffset(offset - PAGE_SIZE);
+                        }}>Назад</button>
+                        <span className="muted text-sm tabular-nums">{offset + 1}–{offset + rows.length}</span>
+                        <button className="outlineBtn" disabled={!loaded.hasNext} onClick={() => {
+                          top();
+                          setOffset(offset + PAGE_SIZE);
+                        }}>Далее</button>
+                      </nav>
                     )}
                   </>
                 )}
@@ -438,7 +496,7 @@ export function DashboardShell() {
                   </>
                 )}
                 {tab === "book" && salon && stats &&
-                  (stats.total > 0 || (day === today && cams.some((cam) => cam.rules_active))) && (
+                  (stats.total > 0 || pending > 0 || (day === today && cams.some((cam) => cam.rules_active))) && (
                     <ScoreDetails stats={stats} day={day} onReview={() => go("alerts")} />
                   )}
                 {(tab === "book" || tab === "schedule" || tab === "notifications") && (
@@ -493,7 +551,7 @@ export function DashboardShell() {
       <MobileTabs active={tab} go={go} unread={unread} open={mobile} menu={() => setMobile(true)} />
       {picked && (
         <Review
-          item={rows.find((x) => x.id === picked.id) ?? picked}
+          item={loaded?.detail?.id === picked.id ? loaded.detail : picked}
           cams={all}
           salons={salons}
           close={() => {

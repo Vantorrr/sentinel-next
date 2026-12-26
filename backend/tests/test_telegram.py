@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from sentinel.api.routes.notifications import router
+from sentinel.api.routes.notifications import _delivery, router
 from sentinel.core.auth import TenantContext, get_current_tenant
 from sentinel.core.events import EventBus
 from sentinel.db.base import Base, get_db
@@ -278,6 +278,11 @@ async def test_send_escalate_authorize_and_edit(tg):
     sent = [call.kwargs["chat_id"] for call in calls if call.args[0] == "sendPhoto"]
     assert sorted(sent) == ["1", "2", "3", "5"]  # not the second salon's owner or support
     assert any(call.args[0] == "editMessageCaption" for call in calls)
+    for chat, count in (("1", 1), ("2", 1), ("4", 0)):
+        reply, = await commands._report(chat, "/status")
+        assert f"для этого чата за сегодня — {count}" in reply
+    support, = await commands._report("6", "/status")
+    assert "для этого чата" not in support
 
     async def click(chat, message_id, action):
         await commands.callback(tg.api, {
@@ -339,6 +344,10 @@ async def test_desk_card_edits_only_on_observed_minute_then_final_frame(tg, monk
     final = calls[-1].kwargs["caption"]
     assert "4 мин 31 с" in final and "Наблюдение завершено" in final
     async with tg.sessions() as db:
+        delivery = _delivery(await db.scalar(select(Job).where(Job.alert_id == tg.alert_id)))
+        assert delivery["first_sent_at"] == start
+        assert delivery["sent_at"] == start + timedelta(seconds=96)
+        assert delivery["has_photo"] and "message_id" not in delivery
         tenant = await db.get(Tenant, "a")
         for history in (False, True):
             report = await reports.incidents(db, tenant, history)
@@ -447,6 +456,10 @@ async def test_scoped_invites_and_owners(tg, monkeypatch):
 
 async def test_daily_digest_routed_once_per_salon(tg):
     evening = NOW.replace(hour=20, minute=58)
+    async with tg.sessions.begin() as db:
+        row = await db.get(Alert, tg.alert_id)
+        row.created_at = evening - timedelta(minutes=5)
+        row.status = "disputed"
     for _ in range(2):
         await reports.plan_reports(evening)
     async with tg.sessions() as db:
@@ -456,6 +469,8 @@ async def test_daily_digest_routed_once_per_salon(tg):
             assert f"Салон {row.tenant_id}" in row.body
             assert not ("Салон a" in row.body and "Салон b" in row.body)
             assert row.target_id in (2, 3, 4)
+            count = 1 if row.tenant_id == "a" else 0
+            assert f"На проверке · без штрафа · {count}" in row.body
 
 
 async def test_reports_distinguish_zero_penalties_from_no_data(tg, monkeypatch):
@@ -555,6 +570,7 @@ async def test_bot_responds_when_recorder_does_not_send_pictures(monkeypatch):
     monkeypatch.setattr(reports, "cameras_by_salon", lambda: {"a": cameras})
     stats = SimpleNamespace(to_dict=lambda: {
         "total": 0, "critical": 0, "avg_response_seconds": None, "score": 100, "chapters": {},
+        "pending_review": 0,
     })
     monkeypatch.setattr(reports, "aggregate", AsyncMock(return_value=(stats, {})))
     db = AsyncMock()
@@ -816,3 +832,126 @@ async def test_capture_failure_is_not_an_offline_diagnosis(tg, monkeypatch):
     assert call["chat_id"] == "6"
     assert "OPEN000556" in call["text"] and "не удалось сделать снимок" in call["text"]
     assert "Нет связи" not in call["text"] and "не в сети" not in call["text"]
+
+
+async def test_disputed_are_visible_on_request_without_push_or_penalty(tg, monkeypatch):
+    monkeypatch.setattr(telegram.cfg, "FRONTEND_URL", "https://salon.test/")
+    monkeypatch.setattr(reports, "cameras_by_salon", lambda: {})
+    async with tg.sessions.begin() as db:
+        row = await db.get(Alert, tg.alert_id)
+        row.status = "disputed"
+        row.zone_name = "Чай <зал> & 1"
+        row.description = "PRIVATE описание"
+        other = incident("b", tg.now)
+        other.status, other.zone_name = "disputed", "PRIVATE другой салон"
+        db.add(other)
+    for command in ("🔔 Замечания", "/history"):
+        tg.api.call.reset_mock()
+        await commands.message(tg.api, {
+            "chat": {"id": 1, "type": "private"}, "from": {"id": 1}, "text": command,
+        }, "bot")
+        tg.api.call.assert_awaited_once()
+        options = tg.api.call.await_args.kwargs
+        assert options["link_preview_options"]["is_disabled"]
+        reply = options["text"]
+        assert "На проверке · без штрафа" in reply and "Чай &lt;зал&gt; &amp; 1" in reply
+        assert f'<a href="https://salon.test/?incident={tg.alert_id}">Открыть</a>' in reply
+        assert "Замечаний нет" not in reply and "PRIVATE" not in reply
+    async with tg.sessions() as db:
+        assert not await db.scalar(select(Job.id))
+
+
+async def test_service_counts_are_local_to_each_salon_and_day(tg, monkeypatch):
+    # 00:01 in Moscow. Two alerts belong to different days despite the same UTC date.
+    now = NOW.replace(hour=21, minute=1)
+    monkeypatch.setattr(commands, "datetime", SimpleNamespace(now=lambda tz: now))
+    camera = {
+        "stream_status": "online", "last_frame_at": now, "last_rule_check_at": now,
+        "analysis_status": "ready", "reception_timer": {"state": "occupied"},
+    }
+    monkeypatch.setattr(reports, "cameras_by_salon", lambda: {"a": [camera], "b": [camera]})
+    async with tg.sessions.begin() as db:
+        row = await db.get(Alert, tg.alert_id)
+        row.created_at = now - timedelta(seconds=10)
+        yesterday = incident(now=now, age=120)
+        pending = incident(now=now, age=20)
+        dismissed = incident(now=now, age=30)
+        pending.status = yesterday.status = "disputed"
+        dismissed.status = "false_positive"
+        db.add_all([pending, yesterday, dismissed, Target(chat_id="1", role="support", label="Тех")])
+    own, other = await commands._report("1", "/status")
+    assert "Салон a" in own and "замечаний 1 · на проверке без штрафа 1" in own
+    assert "ИИ видит сотрудника" in own
+    assert "Салон b" in other and "Сегодня" not in other and "Стойка" not in other
+    tech, = await commands._report("6", "/status")
+    assert "Сегодня" not in tech and "Стойка" not in tech
+    for cmd in ("/alerts", "/history", "/summary"):
+        assert await commands._report("6", cmd) == ["Для этой роли доступны только технические уведомления."]
+    summary, = await commands._report("1", "/summary")
+    assert "Замечаний 1 · критичных 1" in summary and "На проверке · без штрафа · 1" in summary
+    assert "Салон b" not in summary
+
+
+async def test_large_review_feed_preserves_complete_links_and_open_items(tg, monkeypatch):
+    monkeypatch.setattr(telegram.cfg, "FRONTEND_URL", "https://salon.test")
+    async with tg.sessions.begin() as db:
+        for i in range(25):
+            row = incident(now=tg.now, age=i)
+            row.description = "&" * 130
+            row.zone_name = "<" * 40
+            row.status = "new" if i < 15 else "disputed"
+            db.add(row)
+        await db.flush()
+        salon = await db.get(Tenant, "a")
+        for history in (False, True):
+            reply = await reports.incidents(db, salon, history)
+            assert "На проверке · без штрафа" in reply and "Новое" in reply
+            assert len(reply) <= 4096 and "Остальные данные" in reply
+            assert reply.count("<a ") == reply.count("</a>") == 3
+            assert reply.count("<b>") == reply.count("</b>")
+        monkeypatch.setattr(telegram.cfg, "FRONTEND_URL", "http://localhost:3000")
+        assert "href" not in await reports.incidents(db, salon, False)
+
+
+async def test_stale_personal_binding_cannot_read_or_receive_reports(tg):
+    from sentinel.db.models.tenant import User
+
+    async with tg.sessions.begin() as db:
+        db.add(User(
+            id="revoked", tenant_id="a", name="Test", role="admin", telegram_role="manager",
+            email="disabled@example.invalid", password_hash="disabled",
+            access_key_hash="a" * 64, is_active=False,
+        ))
+        await db.flush()
+        (await db.get(Target, 2)).user_id = "revoked"
+    for cmd in ("/status", "/alerts", "/history", "/summary"):
+        assert not await commands._report("2", cmd)
+    await reports.plan_reports(NOW.replace(hour=20, minute=58))
+    async with tg.sessions() as db:
+        assert set(await db.scalars(select(Job.target_id).where(Job.kind == "evening"))) == {3, 4}
+
+
+async def test_personal_secondary_role_needs_same_chat_and_active_key_on_delivery(tg):
+    from sentinel.db.models.tenant import User
+
+    async with tg.sessions.begin() as db:
+        db.add(User(
+            id="pilot", tenant_id="a", name="Test", role="admin", telegram_role="admin",
+            email="pilot@example.invalid", password_hash="disabled",
+            access_key_hash="a" * 64, is_active=True,
+        ))
+        await db.flush()
+        for i in (1, 2):
+            (await db.get(Target, i)).user_id = "pilot"
+        assert [x.id for x in await outbox.recipients(db, "a", ["admin", "manager"])] == [1]
+        (await db.get(Target, 2)).chat_id = "1"
+        assert [x.id for x in await outbox.recipients(db, "a", ["admin", "manager"])] == [1, 2]
+        await outbox.queue_incident(db, await db.get(Alert, tg.alert_id))
+    await reports.plan_reports(NOW.replace(hour=20, minute=58))
+    async with tg.sessions.begin() as db:
+        assert await db.scalar(select(Job.id).where(Job.kind == "evening", Job.target_id == 2))
+        (await db.get(User, "pilot")).is_active = False
+    while await outbox.deliver_one(tg.api):
+        pass
+    assert all(call.kwargs["chat_id"] != "1" for call in tg.api.call.await_args_list)
+    assert not await commands._report("1", "/status")

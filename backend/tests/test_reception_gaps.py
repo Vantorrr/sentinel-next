@@ -25,6 +25,40 @@ def _frame(tracker, second, *, gap=False, person=None, policy=None):
     )
 
 
+def test_activity_counts_fresh_checks_once_across_duplicate_zones_pauses_and_recovery():
+    tracker = _tracker(RECEPTION, replace(RECEPTION, id="second"))
+    assert tracker.reception_activity(0) is None
+    _frame(tracker, 1, person=STAFF)
+    _frame(tracker, 6, person={})
+    _frame(tracker, 11)
+    _frame(tracker, 11)
+    _frame(tracker, 7)
+    _frame(tracker, 18, gap=True)
+    tracker.pause()
+    assert tracker.reception_timer()["state"] == "paused"
+    assert tracker.reception_activity(19) == {
+        "window_minutes": 15, "occupied": 1, "uncertain": 1, "not_seen": 2, "pauses": 1,
+    }
+    _frame(tracker, 70)
+    assert tracker.reception_activity(901) == {
+        "window_minutes": 15, "occupied": 0, "uncertain": 1, "not_seen": 3, "pauses": 2,
+    }
+    assert tracker.reception_activity(970) is None
+
+
+def test_activity_respects_schedule_and_rule_scope():
+    tracker = _tracker(RECEPTION)
+    for policy in ({"open": False}, {"open": True, "rules": {}}):
+        _frame(tracker, 0)
+        assert tracker.reception_activity(0)["not_seen"] == 1
+        _frame(tracker, 5, policy=policy)
+        assert tracker.reception_activity(5) is None
+        tracker.reset()
+    _frame(tracker, 10)
+    tracker.reload_zones([RECEPTION])
+    assert tracker.reception_activity(10) is None
+
+
 @pytest.mark.parametrize("delay,flag", [(8, True), (12, True), (15, False), (30, False)])
 def test_reception_preserves_observed_time_but_requires_three_new_frames(delay, flag):
     tracker = _tracker(RECEPTION)

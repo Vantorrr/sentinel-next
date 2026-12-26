@@ -49,4 +49,5 @@ class NotificationLog(Base):
     message_id: Mapped[int | None] = mapped_column(Integer)
     has_photo: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    first_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

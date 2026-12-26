@@ -58,6 +58,38 @@ function status(cam: CameraInfo) {
     ? "Снимок не получен"
     : health[cam.stream_status || ""] || "Нет связи";
 }
+function DeskChecks({ activity }: { activity: NonNullable<CameraInfo["reception_activity"]> }) {
+  const { occupied, uncertain, not_seen, pauses, window_minutes } = activity;
+  const total = occupied + uncertain + not_seen;
+  if (!total) return null;
+  const parts = [
+    { label: "Виден", count: occupied, color: "bg-emerald-500" },
+    { label: "Неясно", count: uncertain, color: "bg-slate-300" },
+    { label: "Не виден", count: not_seen, color: "bg-amber-500" },
+  ];
+  return (
+    <div className="mt-1 w-full border-t border-slate-100 pt-2 tabular-nums">
+      <div className="flex flex-wrap justify-between gap-x-2">
+        <strong>Сотрудник в кадре · {window_minutes} мин</strong>
+        <div>Кадров {total} · пауз {pauses}</div>
+      </div>
+      <div className="my-2 flex h-1.5 overflow-hidden rounded-full" aria-hidden="true">
+        {parts.map(({ label, count, color }) => (
+          <div key={label} className={color} style={{ width: (100 * count) / total + "%" }} />
+        ))}
+      </div>
+      <div className="flex flex-wrap justify-between gap-x-2 text-xs">
+        {parts.map(({ label, count, color }) => (
+          <div key={label} className="flex items-center gap-1">
+            <i aria-hidden="true" className={`size-2 rounded-full ${color}`} />
+            {label} <b>{count}</b>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function deskStatus(cam: CameraInfo) {
   const timer = cam.reception_timer;
   if (!timer) return null;
@@ -216,6 +248,7 @@ function CameraTile({
                 <strong>Стойка · {desk.title}</strong>
                 {desk.progress && <span>{desk.progress}</span>}
                 <p>{desk.note}</p>
+                {cam.reception_activity && <DeskChecks activity={cam.reception_activity} />}
               </div>
             )}
             <div className={"notice cameraDiagnosis" + (!online ? " err" : "")}>

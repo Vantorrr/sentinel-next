@@ -49,6 +49,14 @@ class ReceptionTimer(BaseModel):
     samples: int
 
 
+class ReceptionActivity(BaseModel):
+    window_minutes: int
+    occupied: int
+    uncertain: int
+    not_seen: int
+    pauses: int
+
+
 class CameraResponse(BaseModel):
     id: str
     name: str
@@ -74,6 +82,7 @@ class CameraResponse(BaseModel):
     analysis_active: bool = False
     rules_active: bool = False
     reception_timer: ReceptionTimer | None = None
+    reception_activity: ReceptionActivity | None = None
     entry_reception_checks: list[str] = Field(default_factory=list)
     zones_configured: bool | None = None
     last_rule_check_at: str | None = None

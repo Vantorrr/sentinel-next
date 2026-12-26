@@ -2,12 +2,15 @@
 
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
+from html import escape
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sentinel.core.config import get_settings
 from sentinel.db.base import AsyncSessionLocal
+from sentinel.db.models.notifications import NotificationLog as Job
 from sentinel.db.models.notifications import NotificationTarget as Target
 from sentinel.db.models.person import Alert, NarrativeSummary
 from sentinel.db.models.tenant import Tenant
@@ -17,6 +20,21 @@ from sentinel.services.notifications.cards import (
     desk_seconds, dismissed_desk, duration, observation, review_label, safe, utc,
 )
 from sentinel.services.notifications.outbox import FRESH, queue_text
+from sentinel.services.notifications.links import authorized_targets
+
+
+def _message(blocks: list[str]) -> str:
+    """Truncate between HTML blocks only. Count UTF-16 units conservatively."""
+    suffix = "Остальные данные — в кабинете."
+    body = "\n".join(blocks)
+    if len(body.encode("utf-16-le")) <= 2 * 4096:
+        return body
+    remaining = 4096 - len(suffix)
+    for i, block in enumerate(blocks):
+        remaining -= len(block.encode("utf-16-le")) // 2 + 1
+        if remaining < 0:
+            return "\n".join([*blocks[:i], suffix])
+    return body
 
 
 def cameras_by_salon() -> dict[str, list[dict]]:
@@ -88,8 +106,21 @@ def _desk_status(cam: dict, now: datetime) -> str | None:
     return f"Стойка · {reason} · проверок {int(samples)}."
 
 
+def _closed_hours(tenant: Tenant, now: datetime) -> str | None:
+    local = now.astimezone(ZoneInfo(tenant.timezone))
+    slots = (tenant.schedule or {}).get(str(local.weekday()))
+    if slots is None or tenant.is_active is None or is_open(tenant, now):
+        return None
+    if tenant.closed:
+        return "Салон отмечен как закрытый. Проверки сервиса на паузе."
+    if not slots:
+        return "Сегодня выходной. Проверки сервиса на паузе."
+    hours = ", ".join(f"{start}–{end}" for start, end in slots)
+    return f"Вне рабочих часов. График на сегодня · {safe(hours, 100)} по времени салона."
+
+
 def _camera_lines(
-    tenant: Tenant, cameras: list[dict], now: datetime, *, details: bool,
+    tenant: Tenant, cameras: list[dict], now: datetime, *, details: bool, show_desk: bool = True,
 ) -> list[str]:
     zone = ZoneInfo(tenant.timezone)
     lines = [f"✅ Бот подключён · {now.astimezone(zone):%H:%M} по времени салона"]
@@ -99,11 +130,15 @@ def _camera_lines(
     fresh = sum(_fresh(cam, now) for cam in cameras)
     active = sum(_analyzing(cam, now) for cam in cameras)
     checks = [stamp for cam in cameras if (stamp := _checked(cam, now))]
+    closed = _closed_hours(tenant, now) if not checks else None
+    rules = closed or "Сейчас нет свежих проверок правил"
+    if checks:
+        rules = (f"Проверка правил · {len(checks)} из {total} камер · "
+                 f"{max(checks).astimezone(zone):%H:%M:%S}")
     lines.extend([
         f"📷 Свежий кадр за {int(FRESH.total_seconds())} с · {fresh} из {total} камер",
         f"ИИ анализирует · {active} из {total} камер",
-        (f"📕 Проверка правил · {len(checks)} из {total} камер · "
-         f"{max(checks).astimezone(zone):%H:%M:%S}") if checks else "📕 Сейчас нет свежих проверок правил",
+        f"📕 {rules}",
     ])
     statuses = {
         "offline": "Нет связи с камерой", "timeout": "Ждём новый снимок от Hik-Connect",
@@ -150,11 +185,21 @@ def _camera_lines(
             name = str(cam.get("name") or "")
             if name and "://" not in name:
                 prefix += f" · {safe(name, 44)}"
-            lines.append(f"\n<b>{prefix}</b> · {label}")
+            entry = [f"\n<b>{prefix}</b> · {label}"]
             if stamp:
-                lines.append(f"Последний снимок · {stamp.astimezone(zone):%d.%m %H:%M:%S}")
-            if desk := _desk_status(cam, now):
-                lines.append(desk)
+                entry.append(f"Последний снимок · {stamp.astimezone(zone):%d.%m %H:%M:%S}")
+            if show_desk and not closed and (desk := _desk_status(cam, now)):
+                entry.append(desk)
+                if activity := cam.get("reception_activity"):
+                    occupied = activity["occupied"]
+                    uncertain = activity["uncertain"]
+                    absent = activity["not_seen"]
+                    entry.append(
+                        f"За {activity['window_minutes']} мин · кадров {occupied + uncertain + absent}\n"
+                        f"Сотрудник виден — {occupied}, неясно — {uncertain}, не виден — {absent}. "
+                        f"Пауз в проверках — {activity['pauses']}."
+                    )
+            lines.append("\n".join(entry))
     if details and not latest:
         lines.append("Последний снимок · нет данных")
     if details and total > 12:
@@ -180,47 +225,99 @@ def _camera_lines(
             lines.append("Проверяем поступление новых кадров автоматически.")
     if active < fresh:
         lines.append("Для камер с кадром без анализа проверьте статус ИИ в кабинете.")
-    if active and not checks:
+    if active and not checks and not closed:
         lines.append("Проверьте часы работы салона, разметку зон и включённые правила.")
     return lines
 
 
-def camera_status(tenant: Tenant, now: datetime | None = None) -> str:
+def camera_status(
+    tenant: Tenant, now: datetime | None = None, *, show_desk: bool = True, counts: str = "",
+) -> str:
     cameras = cameras_by_salon().get(tenant.id, [])
     lines = [f"<b>{safe(tenant.name)}</b>"]
-    lines.extend(_camera_lines(tenant, cameras, now or datetime.now(UTC), details=True))
-    return "\n".join(lines)
+    if counts:
+        lines.append(counts)
+    lines.extend(_camera_lines(tenant, cameras, now or datetime.now(UTC), details=True, show_desk=show_desk))
+    return _message(lines)
+
+
+def _review_item(alert: Alert, zone: ZoneInfo) -> str:
+    local = utc(alert.created_at).astimezone(zone)
+    subject = safe(alert.zone_name or alert.title or "Эпизод", 40)
+    label = f"№{alert.id} · {local:%d.%m %H:%M} · {subject}"
+    if seconds := desk_seconds(alert):
+        label += f" · наблюдение {duration(seconds)}"
+    frontend = get_settings().FRONTEND_URL.rstrip("/")
+    if frontend.startswith("https://"):
+        label += f' · <a href="{escape(frontend)}/?incident={alert.id}">Открыть</a>'
+    return label
 
 
 async def incidents(db: AsyncSession, tenant: Tenant, history: bool) -> str:
+    now = datetime.now(UTC)
     stmt = select(Alert).where(
         Alert.tenant_id == tenant.id,
-        Alert.created_at >= datetime.now(UTC) - timedelta(days=7 if history else 1),
-    )
-    if not history:
-        stmt = stmt.where(Alert.status.in_(("new", "acknowledged")))
-    period = "История за 7 дней" if history else "Открытые за 24 часа"
+        Alert.created_at >= now - timedelta(days=7 if history else 1),
+    ).order_by(Alert.created_at.desc(), Alert.id.desc())
+    period = "История за 7 дней" if history else "Замечания за 24 часа"
     lines = [f"<b>{safe(tenant.name)}</b> · {period}"]
     zone = ZoneInfo(tenant.timezone)
-    for alert in await db.scalars(stmt.order_by(Alert.created_at.desc()).limit(12)):
+    # Reserve room for reviews even when many newer open alerts dominate the feed.
+    reviews = (await db.scalars(stmt.where(Alert.status == "disputed").limit(4))).all()
+    if reviews:
+        lines.append("\n<b>На проверке · без штрафа</b>")
+        lines.extend(_review_item(alert, zone) for alert in reviews[:3])
+        if len(reviews) > 3:
+            lines.append("Остальные эпизоды на проверке — в кабинете.")
+
+    condition = Alert.status != "disputed" if history else Alert.status.in_(("new", "acknowledged"))
+    alerts = (await db.scalars(stmt.where(condition).limit(13))).all()
+    if reviews and alerts:
+        lines.append("\n<b>Другие замечания</b>" if history else "\n<b>Открытые замечания</b>")
+    for alert in alerts[:12]:
         local = utc(alert.created_at).astimezone(zone)
-        lines.append(f"\n№{alert.id} · {local:%d.%m %H:%M} · {review_label(alert)}")
+        entry = [f"\n№{alert.id} · {local:%d.%m %H:%M} · {review_label(alert)}"]
         if desk_seconds(alert) is not None or dismissed_desk(alert):
-            lines.append(safe(alert.zone_name or "Ресепшен", 45))
+            entry.append(safe(alert.zone_name or "Ресепшен", 45))
         else:
-            lines.append(safe(alert.description or alert.type, 130))
+            entry.append(safe(alert.description or alert.type, 130))
         if detail := observation(alert, zone):
-            lines.append(detail)
-    if len(lines) == 1:
+            entry.append(detail)
+        lines.append("\n".join(entry))
+    if len(alerts) > 12:
+        lines.append("\nОстальные замечания — в кабинете.")
+    if not alerts and not reviews:
         lines.append("Замечаний нет")
-        if not has_checks(cameras_by_salon().get(tenant.id, []), datetime.now(UTC)):
-            lines.append("Сейчас нет свежих проверок правил. Состояние камер и ИИ — /status.")
-    return "\n".join(lines)
+        if not has_checks(cameras_by_salon().get(tenant.id, []), now):
+            lines.append(
+                _closed_hours(tenant, now)
+                or "Сейчас нет свежих проверок правил. Состояние камер и ИИ — /status."
+            )
+    return _message(lines)
+
+
+async def _today(db: AsyncSession, tenant: Tenant, now: datetime) -> tuple[datetime, dict]:
+    start = now.astimezone(ZoneInfo(tenant.timezone)).replace(hour=0, minute=0, second=0, microsecond=0)
+    stats, _ = await aggregate(db, start, now, tenant.id)
+    return start, stats.to_dict()
+
+
+async def service_status(db: AsyncSession, tenant: Tenant, now: datetime, target_ids: list[int]) -> str:
+    start, today = await _today(db, tenant, now)
+    pending = today["pending_review"]
+    counts = f"Сегодня · замечаний {today['total']} · на проверке без штрафа {pending} · /alerts"
+    # Count cards created today that Telegram accepted, even during retries of an edit.
+    accepted = await db.scalar(select(func.count(Job.id)).where(
+        Job.tenant_id == tenant.id, Job.target_id.in_(target_ids), Job.alert_id.is_not(None),
+        Job.created_at >= start, Job.created_at <= now, Job.message_id.is_not(None), Job.sent_at.is_not(None),
+    ))
+    counts += f"\nTelegram принял карточек для этого чата за сегодня — {accepted}. Обновления не считаются."
+    return camera_status(tenant, now, counts=counts)
 
 
 async def digest(db: AsyncSession, tenant: Tenant, now: datetime, narrative: bool = False) -> str:
-    start = now.astimezone(ZoneInfo(tenant.timezone)).replace(hour=0, minute=0, second=0, microsecond=0)
-    today = (await aggregate(db, start, now, tenant.id))[0].to_dict()
+    start, today = await _today(db, tenant, now)
+    pending = today["pending_review"]
     yesterday = (await aggregate(db, start - timedelta(days=1), start, tenant.id))[0].to_dict()
     cameras = cameras_by_salon().get(tenant.id, [])
     active = has_checks(cameras, now)
@@ -237,6 +334,7 @@ async def digest(db: AsyncSession, tenant: Tenant, now: datetime, narrative: boo
         "",
         score,
         f"Замечаний {today['total']} · критичных {today['critical']}",
+        f"На проверке · без штрафа · {pending}" + (" · /alerts" if pending else ""),
         f"Средняя реакция {response:.0f} с" if response is not None else "Нет данных о реакции",
     ]
     lines.extend(f"• {safe(chapter or 'Без главы')} · {count}"
@@ -247,7 +345,7 @@ async def digest(db: AsyncSession, tenant: Tenant, now: datetime, narrative: boo
         ).order_by(NarrativeSummary.created_at.desc()).limit(1))
         if last:
             lines.append("\n" + safe(last, 500))
-    return "\n".join(lines)
+    return _message(lines)
 
 
 async def ranking(db: AsyncSession, now: datetime) -> str:
@@ -271,7 +369,7 @@ async def ranking(db: AsyncSession, now: datetime) -> str:
     lines.extend(f"{safe(name, 40)} · нет данных" for name in sorted(missing)[:max(0, 50-len(rows))])
     if len(rows) + len(missing) > 50:
         lines.append(f"Первые 50 из {len(rows) + len(missing)} салонов")
-    return "\n".join(lines)
+    return _message(lines)
 
 
 def report_due(tenant: Tenant, now: datetime) -> str | None:
@@ -293,7 +391,7 @@ def report_due(tenant: Tenant, now: datetime) -> str | None:
 
 async def plan_reports(now: datetime) -> None:
     async with AsyncSessionLocal.begin() as db:
-        targets = (await db.scalars(select(Target).where(Target.role != "support"))).all()
+        targets = (await db.scalars(authorized_targets().where(Target.role != "support"))).all()
         salons = {target.tenant_id for target in targets if target.tenant_id}
         for tenant in await db.scalars(select(Tenant).where(Tenant.id.in_(salons))):
             kind = report_due(tenant, now)

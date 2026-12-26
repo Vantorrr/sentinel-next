@@ -391,6 +391,7 @@ class PipelineManager:
             "analysis_active": analyzing,
             "rules_active": checking,
             "reception_timer": timer,
+            "reception_activity": tracker.reception_activity(now) if timer and tracker else None,
             "entry_reception_checks": sorted(tracker.checked_timers) if checking and tracker else [],
             "zones_configured": tracker.active if tracker else None,
             "last_rule_check_at": (

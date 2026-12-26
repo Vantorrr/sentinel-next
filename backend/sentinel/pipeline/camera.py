@@ -17,8 +17,10 @@ forever, making each camera self-healing.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -213,6 +215,11 @@ class CameraReader:
         short_failures = long_failures = 0
         last_good: float | None = None
         reported: str | None = None
+        # A recorder can cycle through cached frames. Compare exact JPEG bytes
+        # only (a static scene is valid), retaining no additional photos.
+        recent: deque[bytes] = deque(maxlen=4)
+        if self.state.latest_jpeg is not None:
+            recent.append(hashlib.sha256(self.state.latest_jpeg).digest())
         while True:
             started = time.monotonic()
             cloud = None
@@ -221,8 +228,8 @@ class CameraReader:
                 if not cloud or not config.hik_serial or not config.hik_channel:
                     raise HikOpenApiError("TOKEN", "Не настроено подключение Hik-Connect")
                 jpeg = await cloud.capture_snapshot(config.hik_serial, config.hik_channel)
-                if jpeg == self.state.latest_jpeg:
-                    # A repeated JPEG is a missed observation, never a new frame.
+                fingerprint = hashlib.sha256(jpeg).digest()
+                if fingerprint in recent:
                     raise HikOpenApiError("STALE", "Нет нового кадра")
                 image = await asyncio.to_thread(
                     cv2.imdecode, np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR
@@ -296,6 +303,7 @@ class CameraReader:
             short_failures = long_failures = 0
             last_good = time.monotonic()
             self.state.retry_at = 0
+            recent.append(fingerprint)
             self.state.latest_jpeg = jpeg
             self.state.frame_height, self.state.frame_width = image.shape[:2]
             self._frame_counter += 1

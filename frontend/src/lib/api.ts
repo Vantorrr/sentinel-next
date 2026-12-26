@@ -383,6 +383,13 @@ export interface Camera {
   analysis_active?: boolean;
   rules_active?: boolean;
   entry_reception_checks?: string[];
+  reception_activity?: {
+    window_minutes: number;
+    occupied: number;
+    uncertain: number;
+    not_seen: number;
+    pauses: number;
+  } | null;
   reception_timer?: {
     state: "occupied" | "uncertain" | "counting" | "confirmed" | "paused";
     observed_sec: number;
